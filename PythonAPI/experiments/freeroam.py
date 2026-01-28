@@ -16,8 +16,8 @@ from hud import HUD
 # ----------------------------
 CARLA_HOST = "localhost"
 CARLA_PORT = 2000
-WINDOW_WIDTH = 1280
-WINDOW_HEIGHT = 720
+WINDOW_WIDTH = 1920
+WINDOW_HEIGHT = 1080
 MAP_NAME = "Town03"
 
 client = carla.Client(CARLA_HOST, CARLA_PORT)
@@ -82,6 +82,12 @@ def display_image(image, display_surface):
     surf = surfarray.make_surface(arr.swapaxes(0, 1))
     display_surface.blit(surf, (0, 0))
     hud.draw(display_surface)
+    # Get vehicle location and display it on the screen
+    vehicle_location = vehicle.get_location()
+    coord_text = f"X: {vehicle_location.x:.2f}, Y: {vehicle_location.y:.2f}, Z: {vehicle_location.z:.2f}"
+    font = pygame.font.SysFont("Arial", 30)
+    text = font.render(coord_text, True, (255, 255, 255))
+    display_surface.blit(text, (10, 10))  # Display coordinates at top-left corner
     pygame.display.flip()
 
 

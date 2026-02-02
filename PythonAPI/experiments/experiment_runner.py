@@ -101,15 +101,12 @@ async def ws_broadcast():
 
 
 def start_ws_server():
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+    async def runner():
+        async with websockets.serve(ws_handler, WS_HOST, WS_PORT):
+            print(f"[WS] Server running on ws://{WS_HOST}:{WS_PORT}")
+            await ws_broadcast()  # keep running
 
-    server = websockets.serve(ws_handler, WS_HOST, WS_PORT)
-    loop.run_until_complete(server)
-    loop.create_task(ws_broadcast)
-
-    print(f"[WS] Speed server running on ws://{WS_HOST}:{WS_PORT}")
-    loop.run_forever()
+    asyncio.run(runner())
 
 
 # ----------------------------
@@ -328,13 +325,9 @@ def approaching_landmark(world, vehicle, max_distance=25.0):
 
     landmarks = world.get_map().get_all_landmarks()
     for lm in landmarks:
-        if lm.type in [
-            carla.LandmarkType.Junction,
-            carla.LandmarkType.Stop,
-            carla.LandmarkType.TrafficLight,
-        ]:
-            lm_loc = lm.transform.location
-            if vehicle_loc.distance(lm_loc) < max_distance:
+        lm_type = lm.type.lower()
+        if any(k in lm_type for k in ["crosswalk", "stop", "trafficlight"]):
+            if vehicle_loc.distance(lm.transform.location) < max_distance:
                 return "PEDESTRIAN"
 
     return None
@@ -396,7 +389,7 @@ try:
 
         vehicle_loc = vehicle.get_location()
         speed = vehicle.get_velocity()
-        cur_speed = math.sqrt(speed.x**2 + speed.y**2 + speed.z**2)
+        cur_speed = 3.6 * math.sqrt(speed.x**2 + speed.y**2 + speed.z**2)
         if time.time() - last_audio_update > 0.1:
             volume = min(1.0, cur_speed / 80.0)
             engine_sound.set_volume(volume)
@@ -578,6 +571,8 @@ try:
                 logger.log(phase_id, "REACTION", hud.speed_kmh, "BRAKE_RT", rt)
                 reacted = True
 
+        speed = vehicle.get_velocity()
+        cur_speed = 3.6 * math.sqrt(speed.x**2 + speed.y**2 + speed.z**2)
         alert = approaching_landmark(world, vehicle)
         latest_payload = {
             "speed": round(cur_speed, 2),

@@ -247,12 +247,53 @@ last_hud_cue = None
 pygame.display.set_caption("CARLA Experiment")
 
 # Attach a camera to the vehicle
+left_mirror_surface = None
+right_mirror_surface = None
+rear_mirror_surface = None
+SIDE_MIRROR_W = 360
+SIDE_MIRROR_H = 240
+REAR_MIRROR_W = 600
+REAR_MIRROR_H = 200
+LEFT_MIRROR_POS = (60, 720)  # left, mid-low
+RIGHT_MIRROR_POS = (WINDOW_WIDTH - 420, 720)  # right, mid-low
+REAR_MIRROR_POS = ((WINDOW_WIDTH - 600) // 2, 120)
 camera_bp = bp_lib.find("sensor.camera.rgb")
 camera_bp.set_attribute("image_size_x", str(WINDOW_WIDTH))
 camera_bp.set_attribute("image_size_y", str(WINDOW_HEIGHT))
 camera_bp.set_attribute("fov", "125")
 camera_transform = carla.Transform(carla.Location(x=1.5, z=2.4))
 camera = world.spawn_actor(camera_bp, camera_transform, attach_to=vehicle)
+
+mirror_bp = bp_lib.find("sensor.camera.rgb")
+mirror_bp.set_attribute("image_size_x", "400")
+mirror_bp.set_attribute("image_size_y", "300")
+mirror_bp.set_attribute("fov", "110")
+
+# Spawn mirror cameras
+left_mirror_tf = carla.Transform(
+    carla.Location(x=0.6, y=-1.05, z=1.35), carla.Rotation(yaw=180)
+)
+left_mirror_cam = world.spawn_actor(mirror_bp, left_mirror_tf, attach_to=vehicle)
+
+right_mirror_tf = carla.Transform(
+    carla.Location(x=0.6, y=1.05, z=1.35), carla.Rotation(yaw=180)
+)
+right_mirror_cam = world.spawn_actor(mirror_bp, right_mirror_tf, attach_to=vehicle)
+
+rear_mirror_tf = carla.Transform(
+    carla.Location(x=-0.1, y=0.0, z=1.55), carla.Rotation(yaw=180)
+)
+rear_mirror_cam = world.spawn_actor(mirror_bp, rear_mirror_tf, attach_to=vehicle)
+
+
+def image_to_surface(image):
+    import numpy as np
+    import pygame.surfarray as surfarray
+
+    arr = np.frombuffer(image.raw_data, dtype=np.uint8)
+    arr = arr.reshape((image.height, image.width, 4))
+    arr = arr[:, :, :3][:, :, ::-1]
+    return surfarray.make_surface(arr.swapaxes(0, 1))
 
 
 # Helper function to display camera images
@@ -266,7 +307,22 @@ def display_image(image, display_surface):
 
     surf = surfarray.make_surface(arr.swapaxes(0, 1))
     display_surface.blit(surf, (0, 0))
+    if left_mirror_surface:
+        display_surface.blit(
+            pygame.transform.scale(left_mirror_surface, (360, 240)), (60, 720)
+        )
 
+    if right_mirror_surface:
+        display_surface.blit(
+            pygame.transform.scale(right_mirror_surface, (360, 240)),
+            (WINDOW_WIDTH - 420, 720),
+        )
+
+    if rear_mirror_surface:
+        display_surface.blit(
+            pygame.transform.scale(rear_mirror_surface, (500, 220)),
+            ((WINDOW_WIDTH - 500) // 2, 160),
+        )
     # Draw HUD last (overlay)
     hud.draw(display_surface)
 
@@ -274,6 +330,19 @@ def display_image(image, display_surface):
 
 
 camera.listen(lambda image: display_image(image, display))
+
+left_mirror_cam.listen(
+    lambda img: globals().__setitem__("left_mirror_surface", image_to_surface(img))
+)
+
+right_mirror_cam.listen(
+    lambda img: globals().__setitem__("right_mirror_surface", image_to_surface(img))
+)
+
+rear_mirror_cam.listen(
+    lambda img: globals().__setitem__("rear_mirror_surface", image_to_surface(img))
+)
+
 
 pygame.mixer.pre_init(frequency=44100, size=-16, channels=2, buffer=1024)
 pygame.init()
@@ -301,7 +370,7 @@ WAYPOINT_SETS = {
             carla.Location(x=177, y=77, z=0)
         ),  # Scenario 2: pedestrian
         carla_map.get_waypoint(
-            carla.Location(x=800, y=250, z=0)
+            carla.Location(x=46, y=191, z=0)
         ),  # Scenario 3: speed zone
     ]
 }
@@ -610,6 +679,10 @@ finally:
         veh.destroy()
     for walker in spawned_walkers:
         walker.destroy()
+    for cam in [left_mirror_cam, right_mirror_cam, rear_mirror_cam]:
+        if cam:
+            cam.stop()
+            cam.destroy()
 
     pygame.quit()
     print("Experiment completed, all actors destroyed.")

@@ -9,9 +9,11 @@ class HUD:
         self.height = height
         pygame.font.init()
 
-        self.font_big = pygame.font.SysFont("Arial", 36, bold=True)
-        self.font_small = pygame.font.SysFont("Arial", 24)
-        self.font_indicator = pygame.font.SysFont("Arial", 20)
+        self.scale = height / 720
+
+        self.font_big = pygame.font.SysFont("Arial", int(36 * self.scale), bold=True)
+        self.font_small = pygame.font.SysFont("Arial", int(24 * self.scale))
+        self.font_indicator = pygame.font.SysFont("Arial", int(20 * self.scale))
 
         self.direction_text = "FOLLOW THE ROAD"
         self.scenario_text = ""
@@ -20,6 +22,8 @@ class HUD:
         self.vehicle_control = None
         self.speed_limit = None
         self.arrow_angle = None
+
+        self.margin = int(40 * self.scale)
 
     def update(self, vehicle, control=None):
         """Update speed and latest control inputs."""
@@ -62,13 +66,18 @@ class HUD:
         speed_text = self.font_big.render(
             f"{int(self.speed_kmh)} km/h", True, (255, 255, 255)
         )
-        hud_surface.blit(speed_text, (30, self.height - 80))
+        hud_surface.blit(
+            speed_text,
+            (self.margin, self.height - speed_text.get_height() - self.margin),
+        )
 
         # Direction guidance (top center)
         direction_render = self.font_big.render(
             self.direction_text, True, (0, 255, 255)
         )
-        rect = direction_render.get_rect(center=(self.width // 2, 40))
+        rect = direction_render.get_rect(
+            center=(self.width // 2, self.margin + direction_render.get_height() // 2)
+        )
         hud_surface.blit(direction_render, rect)
 
         # Scenario cue (below direction)
@@ -76,7 +85,12 @@ class HUD:
             scenario_render = self.font_small.render(
                 self.scenario_text, True, (255, 200, 0)
             )
-            srect = scenario_render.get_rect(center=(self.width // 2, 80))
+            srect = scenario_render.get_rect(
+                center=(
+                    self.width // 2,
+                    rect.bottom + scenario_render.get_height(),
+                )
+            )
             hud_surface.blit(scenario_render, srect)
         # ----------------------------
         # SPEED LIMIT (RIGHT SIDE)
@@ -89,8 +103,12 @@ class HUD:
                 f"{int(self.speed_limit)}", True, limit_color
             )
 
-            circle_center = (self.width - 80, self.height - 80)
-            pygame.draw.circle(hud_surface, (255, 255, 255), circle_center, 35, 3)
+            radius = int(self.height * 0.045)
+            circle_center = (
+                self.width - self.margin - radius,
+                self.height - self.margin - radius,
+            )
+            pygame.draw.circle(hud_surface, (255, 255, 255), circle_center, radius, 3)
             text_rect = limit_text.get_rect(center=circle_center)
             hud_surface.blit(limit_text, text_rect)
 
@@ -98,30 +116,24 @@ class HUD:
         # Control indicators: throttle, brake, reverse, handbrake
         # ----------------------------
         if self.vehicle_control:
-            throttle_text = self.font_indicator.render(
-                f"THROTTLE: {int(self.vehicle_control.throttle*100)}%",
-                True,
-                (0, 255, 0),
-            )
-            brake_text = self.font_indicator.render(
-                f"BRAKE: {int(self.vehicle_control.brake*100)}%", True, (255, 0, 0)
-            )
-            reverse_text = self.font_indicator.render(
-                f"REVERSE: {'ON' if self.vehicle_control.reverse else 'OFF'}",
-                True,
-                (255, 255, 0),
-            )
-            handbrake_text = self.font_indicator.render(
-                f"HANDBRAKE: {'ON' if self.vehicle_control.hand_brake else 'OFF'}",
-                True,
-                (255, 0, 255),
-            )
+            indicators = [
+                (f"THROTTLE: {int(self.vehicle_control.throttle*100)}%", (0, 255, 0)),
+                (f"BRAKE: {int(self.vehicle_control.brake*100)}%", (255, 0, 0)),
+                (
+                    f"REVERSE: {'ON' if self.vehicle_control.reverse else 'OFF'}",
+                    (255, 255, 0),
+                ),
+                (
+                    f"HANDBRAKE: {'ON' if self.vehicle_control.hand_brake else 'OFF'}",
+                    (255, 0, 255),
+                ),
+            ]
 
-            hud_surface.blit(throttle_text, (10, 100))
-            hud_surface.blit(brake_text, (10, 130))
-            hud_surface.blit(reverse_text, (10, 160))
-            hud_surface.blit(handbrake_text, (10, 190))
-
+            y = self.margin * 2
+            for text, color in indicators:
+                render = self.font_indicator.render(text, True, color)
+                hud_surface.blit(render, (self.margin, y))
+                y += render.get_height() + 6
         self.draw_arrow(hud_surface)
 
         surface.blit(hud_surface, (0, 0))

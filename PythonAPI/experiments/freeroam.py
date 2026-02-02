@@ -16,8 +16,8 @@ from hud import HUD
 # ----------------------------
 CARLA_HOST = "localhost"
 CARLA_PORT = 2000
-WINDOW_WIDTH = 1920
-WINDOW_HEIGHT = 1080
+WINDOW_WIDTH = 3440
+WINDOW_HEIGHT = 1440
 MAP_NAME = "Town03"
 
 client = carla.Client(CARLA_HOST, CARLA_PORT)
@@ -67,7 +67,7 @@ pygame.display.set_caption("CARLA Free Roam")
 camera_bp = bp_lib.find("sensor.camera.rgb")
 camera_bp.set_attribute("image_size_x", str(WINDOW_WIDTH))
 camera_bp.set_attribute("image_size_y", str(WINDOW_HEIGHT))
-camera_bp.set_attribute("fov", "110")
+camera_bp.set_attribute("fov", "125")
 camera_transform = carla.Transform(carla.Location(x=1.5, z=2.4))
 camera = world.spawn_actor(camera_bp, camera_transform, attach_to=vehicle)
 

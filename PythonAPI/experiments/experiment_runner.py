@@ -8,6 +8,11 @@ from carla.command import SpawnActor, SetAutopilot, FutureActor, DestroyActor
 import pygame
 import time
 import math
+import asyncio
+import websockets
+import threading
+import weakref
+import json
 from logger import ExperimentLogger
 from phase_manager import PhaseManager
 from joystick_controller import JoystickController
@@ -18,15 +23,25 @@ from hud import HUD
 # ----------------------------
 while True:
     try:
-        phase_id = int(input("Enter phase of study (1 = Baseline, 2 = Assisted): "))
-        if phase_id in [1, 2]:
+        phase_id = int(
+            input(
+                "Enter phase of study (1 = Baseline, 2 = Assisted-A, 3 = Assisted-H, 4-Assisted-AH): "
+            )
+        )
+        if phase_id in [1, 4]:
             break
         else:
-            print("Please enter 1 or 2")
+            print("Please enter 1, 2, 3 or 4")
     except ValueError:
-        print("Please enter a number: 1 or 2")
+        print("Please enter a number: 1-4")
 
-phase_name = "Baseline" if phase_id == 1 else "Assisted"
+phase_name = "Baseline"
+if phase_id == 2:
+    phase_name = "Assisted-A"
+elif phase_id == 3:
+    phase_name = "Assisted-H"
+elif phase_id == 4:
+    phase_name = "Assisted-AH"
 
 waypoint_index = 0
 WAYPOINT_RADIUS = 40  # meters
@@ -40,14 +55,62 @@ PHASE_TIME_LIMIT = 180
 WAYPOINT_RADIUS = 6.0
 MIN_START_DISTANCE = 30.0
 SCENARIO_BUFFER_DISTANCE = 80.0
-WINDOW_WIDTH = 1280
-WINDOW_HEIGHT = 720
-
+WINDOW_WIDTH = 3440
+WINDOW_HEIGHT = 1440
+sensors = []
 
 client = carla.Client(CARLA_HOST, CARLA_PORT)
 client.set_timeout(10.0)
 world = client.get_world()
 bp_lib = world.get_blueprint_library()
+
+# ----------------------------
+# WebSocket CONFIG
+# ----------------------------
+WS_HOST = "0.0.0.0"
+WS_PORT = 8765
+SEND_RATE_HZ = 20
+cur_speed = 0.0
+latest_payload = {}
+ws_clients = set()
+ws_running = True
+
+
+# ----------------------------
+# WebSocket SERVER
+# ----------------------------
+async def ws_handler(websocket):
+    ws_clients.add(websocket)
+    try:
+        while ws_running:
+            await asyncio.sleep(0.1)
+    finally:
+        ws_clients.remove(websocket)
+
+
+async def ws_broadcast():
+    global cur_speed
+    interval = 1.0 / SEND_RATE_HZ
+    while ws_running:
+        if ws_clients:
+            msg = json.dumps(latest_payload)
+            await asyncio.gather(
+                *[client.send(msg) for client in ws_clients], return_exceptions=True
+            )
+        await asyncio.sleep(interval)
+
+
+def start_ws_server():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    server = websockets.serve(ws_handler, WS_HOST, WS_PORT)
+    loop.run_until_complete(server)
+    loop.create_task(ws_broadcast)
+
+    print(f"[WS] Speed server running on ws://{WS_HOST}:{WS_PORT}")
+    loop.run_forever()
+
 
 # ----------------------------
 # Set synchronous mode
@@ -94,6 +157,42 @@ if vehicle is None:
 vehicle.set_simulate_physics(True)
 vehicle.apply_control(carla.VehicleControl(throttle=0.001))
 
+
+# =====================
+# COLLISION CALLBACK
+# =====================
+def collision_callback(actor_type, actor_id, event):
+    other = event.other_actor
+    impulse = event.normal_impulse
+    intensity = (impulse.x**2 + impulse.y**2 + impulse.z**2) ** 0.5
+
+    collision_details = (
+        f"{actor_type} (id={actor_id}) collided with "
+        f"{other.type_id} (id={other.id}) | "
+        f"Intensity={intensity:.2f}\n"
+    )
+    print(collision_details)
+    logger.log(
+        phase_id, "COLLISION", cur_speed, "RED_LIGHT_VIOLATION", collision_details
+    )
+
+
+# =====================
+# ATTACH COLLISION SENSOR
+# =====================
+def attach_collision_sensor(world, actor, actor_type):
+    bp = world.get_blueprint_library().find("sensor.other.collision")
+    sensor = world.spawn_actor(bp, carla.Transform(), attach_to=actor)
+
+    weak_actor = weakref.ref(actor)
+    sensor.listen(
+        lambda event: collision_callback(
+            actor_type, weak_actor().id if weak_actor() else "unknown", event
+        )
+    )
+    return sensor
+
+
 # ----------------------------
 # Spawn traffic (cars + walkers) if none exists
 # ----------------------------
@@ -117,7 +216,7 @@ for i, sp in enumerate(spawn_points[:VEHICLE_NUM]):
         tm.ignore_lights_percentage(veh, 0)
         tm.ignore_signs_percentage(veh, 0)
         tm.ignore_vehicles_percentage(veh, 0)
-        tm.vehicle_percentage_speed_difference(veh, random.randint(20, 90))
+        tm.vehicle_percentage_speed_difference(veh, random.randint(-10, 0))
         spawned_vehicles.append(veh)
 
 walker_list = []
@@ -154,7 +253,7 @@ pygame.display.set_caption("CARLA Experiment")
 camera_bp = bp_lib.find("sensor.camera.rgb")
 camera_bp.set_attribute("image_size_x", str(WINDOW_WIDTH))
 camera_bp.set_attribute("image_size_y", str(WINDOW_HEIGHT))
-camera_bp.set_attribute("fov", "110")
+camera_bp.set_attribute("fov", "125")
 camera_transform = carla.Transform(carla.Location(x=1.5, z=2.4))
 camera = world.spawn_actor(camera_bp, camera_transform, attach_to=vehicle)
 
@@ -179,30 +278,67 @@ def display_image(image, display_surface):
 
 camera.listen(lambda image: display_image(image, display))
 
+pygame.mixer.pre_init(frequency=44100, size=-16, channels=2, buffer=1024)
+pygame.init()
+engine_sound = pygame.mixer.Sound("sounds/engine_drive.wav")
+engine_sound.set_volume(0.4)
 # Initialize joystick and logger
 # joystick_controller = JoystickController(vehicle, config_path="wheel_config.ini")
 joystick_controller = JoystickController(vehicle)
 logger = ExperimentLogger()
 manager = PhaseManager(world, vehicle, joystick_controller, logger)
 
+
 # ----------------------------
 # Route & Scenarios
 # ----------------------------
 carla_map = world.get_map()
-spawn_wp = carla_map.get_waypoint(vehicle.get_location())
 
 # Scenario waypoints (hardcoded, far apart)
-scenario_waypoints = [
-    carla_map.get_waypoint(carla.Location(x=-87, y=119, z=0)),  # Scenario 1: stoplight
-    carla_map.get_waypoint(carla.Location(x=177, y=77, z=0)),  # Scenario 2: pedestrian
-    carla_map.get_waypoint(carla.Location(x=800, y=250, z=0)),  # Scenario 3: speed zone
-]
+WAYPOINT_SETS = {
+    1: [
+        carla_map.get_waypoint(
+            carla.Location(x=-87, y=119, z=0)
+        ),  # Scenario 1: stoplight
+        carla_map.get_waypoint(
+            carla.Location(x=177, y=77, z=0)
+        ),  # Scenario 2: pedestrian
+        carla_map.get_waypoint(
+            carla.Location(x=800, y=250, z=0)
+        ),  # Scenario 3: speed zone
+    ]
+}
+scenario_waypoints = WAYPOINT_SETS[phase_id]
 scenario_meta = [
     ("Prepare to stop", "STOPLIGHT AHEAD"),
     ("Slow down", "PEDESTRIAN CROSSING"),
     ("Reduce speed", "SPEED ZONE"),
 ]
-virtual_speed_limits = {0: 60, 1: 60, 2: 30}
+
+
+# ==============================
+# UTILS
+# ==============================
+def approaching_landmark(world, vehicle, max_distance=25.0):
+    """
+    Detects pedestrian crossing / junction / stoplight ahead
+    """
+    vehicle_loc = vehicle.get_location()
+    vehicle_wp = world.get_map().get_waypoint(vehicle_loc)
+
+    landmarks = world.get_map().get_all_landmarks()
+    for lm in landmarks:
+        if lm.type in [
+            carla.LandmarkType.Junction,
+            carla.LandmarkType.Stop,
+            carla.LandmarkType.TrafficLight,
+        ]:
+            lm_loc = lm.transform.location
+            if vehicle_loc.distance(lm_loc) < max_distance:
+                return "PEDESTRIAN"
+
+    return None
+
 
 scenario_triggered = [False] * len(scenario_meta)
 
@@ -227,12 +363,19 @@ try:
     logger.log(phase_id, "START", 0, "PHASE_START", phase_name)
     print(f"Starting Phase {phase_id} ({phase_name})")
     elapsed = 0.0
+    # --------------------------
+    # Start WebSocket server
+    # --------------------------
+    ws_thread = threading.Thread(target=start_ws_server, daemon=True)
+    ws_thread.start()
     while True:
         reacted = False
         hud_cue_time = None
         last_hud_cue = None
         hud_direction = ""
         hud_scenario = ""
+        engine_sound.play(loops=-1)
+        last_audio_update = 0
         for event in pygame.event.get():
             if event.type == pygame.QUIT or (
                 event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE
@@ -252,15 +395,18 @@ try:
         vehicle.apply_control(control)
 
         vehicle_loc = vehicle.get_location()
+        speed = vehicle.get_velocity()
+        cur_speed = math.sqrt(speed.x**2 + speed.y**2 + speed.z**2)
+        if time.time() - last_audio_update > 0.1:
+            volume = min(1.0, cur_speed / 80.0)
+            engine_sound.set_volume(volume)
+            last_audio_update = time.time()
+
         # ----------------------------
         # Traffic light violation check
         # ----------------------------
         if vehicle.is_at_traffic_light():
             tl_state = vehicle.get_traffic_light_state()  # RED, YELLOW, GREEN, UNKNOWN
-            vehicle_speed = vehicle.get_velocity()
-            speed_kmh = 3.6 * math.sqrt(
-                vehicle_speed.x**2 + vehicle_speed.y**2 + vehicle_speed.z**2
-            )
             accel = vehicle.get_acceleration()
             tf = vehicle.get_transform()
             forward = tf.get_forward_vector()
@@ -270,7 +416,7 @@ try:
 
             if (
                 tl_state == carla.TrafficLightState.Red
-                and speed_kmh > TOLERANCE_KMH
+                and cur_speed > TOLERANCE_KMH
                 and longitudinal_accel > TOLERANCE_ACCEL
             ):
                 if not traffic_violation_active:
@@ -282,7 +428,7 @@ try:
                     logger.log(
                         phase_id,
                         "TRAFFIC_LIGHT",
-                        speed_kmh,
+                        cur_speed,
                         "RED_LIGHT_VIOLATION",
                         violation_details,
                     )
@@ -291,13 +437,13 @@ try:
 
             elif (
                 tl_state == carla.TrafficLightState.Yellow
-                and speed_kmh > TOLERANCE_KMH
+                and cur_speed > TOLERANCE_KMH
                 and not traffic_violation_active
             ):
                 logger.log(
                     phase_id,
                     "TRAFFIC_LIGHT",
-                    speed_kmh,
+                    cur_speed,
                     "YELLOW_LIGHT_PASS",
                     f"Passed yellow at {vehicle.get_location()}",
                 )
@@ -380,9 +526,7 @@ try:
         # current_virtual_speed = virtual_speed_limits.get(waypoint_index, 60)
         wp = carla_map.get_waypoint(vehicle.get_location())
         speed_limit = vehicle.get_speed_limit()
-        velocity = vehicle.get_velocity()
-        cur_speed = 3.6 * math.sqrt(velocity.x**2 + velocity.y**2 + velocity.z**2)
-
+        overspeed = cur_speed > speed_limit + TOLERANCE_KMH
         if cur_speed > speed_limit + TOLERANCE_KMH:
             if not speed_violation_active:
                 speed_violation_active = True
@@ -434,6 +578,13 @@ try:
                 logger.log(phase_id, "REACTION", hud.speed_kmh, "BRAKE_RT", rt)
                 reacted = True
 
+        alert = approaching_landmark(world, vehicle)
+        latest_payload = {
+            "speed": round(cur_speed, 2),
+            "speed_limit": int(speed_limit),
+            "overspeed": overspeed,
+            "alert": alert,
+        }
         elapsed = time.time() - start_time
 
         # Optional: could also run phase_manager logic here
@@ -441,7 +592,7 @@ try:
 
 except KeyboardInterrupt:
     print("Experiment interrupted by user.")
-    print(f"Phase {phase_name} completed. Duration: {duration:.2f} seconds.")
+    print(f"Phase {phase_name} completed. Duration: {elapsed:.2f} seconds.")
     logger.log(phase_id, "STOP", duration, "PHASE_STOP", phase_name)
 
 except Exception as e:
@@ -451,6 +602,7 @@ except Exception as e:
     traceback.print_exc()
 
 finally:
+    ws_running = False
     if pedestrian:
         pedestrian.destroy()
     logger.close()

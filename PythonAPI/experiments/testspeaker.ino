@@ -5,9 +5,9 @@
 #include <DFRobotDFPlayerMini.h>
 
 
-const char* ssid     = "HUAWEI-2.4G-d9Y4";
-const char* password = "MxwmP9S9";
-const char* ws_host  = "192.168.100.109"; 
+const char* ssid     = "DLSU ALTDSI";
+const char* password = "@nimoL@salle";
+const char* ws_host  = "10.0.0.126"; 
 const uint16_t ws_port = 8765;
 
 WebSocketsClient webSocket;
@@ -135,7 +135,7 @@ void wsEvent(WStype_t type, uint8_t * payload, size_t length) {
       }
 
       int speed = doc["speed"] | 0;
-      int speed_limit = doc["speed_limit"] | 60;
+      int speed_limit = doc["speed_limit"] | 30;
       bool overspeed = doc["overspeed"] | false;
       const char* alert = doc["alert"] | "";
 

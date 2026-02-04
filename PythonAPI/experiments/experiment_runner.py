@@ -44,7 +44,6 @@ elif phase_id == 4:
     phase_name = "Assisted-AH"
 
 waypoint_index = 0
-WAYPOINT_RADIUS = 40  # meters
 
 # ----------------------------
 # CARLA setup
@@ -52,7 +51,7 @@ WAYPOINT_RADIUS = 40  # meters
 CARLA_HOST = "localhost"
 CARLA_PORT = 2000
 PHASE_TIME_LIMIT = 180
-WAYPOINT_RADIUS = 6.0
+WAYPOINT_RADIUS = 3.0
 MIN_START_DISTANCE = 30.0
 SCENARIO_BUFFER_DISTANCE = 80.0
 WINDOW_WIDTH = 3440
@@ -67,7 +66,7 @@ bp_lib = world.get_blueprint_library()
 # ----------------------------
 # WebSocket CONFIG
 # ----------------------------
-WS_HOST = "0.0.0.0"
+WS_HOST = "10.0.0.126"
 WS_PORT = 8765
 SEND_RATE_HZ = 20
 cur_speed = 0.0
@@ -363,23 +362,106 @@ carla_map = world.get_map()
 # Scenario waypoints (hardcoded, far apart)
 WAYPOINT_SETS = {
     1: [
-        carla_map.get_waypoint(
-            carla.Location(x=-87, y=119, z=0)
-        ),  # Scenario 1: stoplight
-        carla_map.get_waypoint(
-            carla.Location(x=177, y=77, z=0)
-        ),  # Scenario 2: pedestrian
-        carla_map.get_waypoint(
-            carla.Location(x=46, y=191, z=0)
-        ),  # Scenario 3: speed zone
-    ]
+        carla_map.get_waypoint(carla.Location(x=-5, y=42, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-64, y=-2, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-85, y=120, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-19, y=138, z=0)),
+        carla_map.get_waypoint(carla.Location(x=173, y=80, z=0)),
+        carla_map.get_waypoint(carla.Location(x=217, y=63, z=0)),
+        carla_map.get_waypoint(carla.Location(x=20, y=193, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-77, y=148, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-143, y=8, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-100, y=-136, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-14, y=-193, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-7, y=-91, z=0)),
+    ],
+    2: [
+        carla_map.get_waypoint(carla.Location(x=-8, y=45, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-12, y=118, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-62, y=131, z=0)),
+        carla_map.get_waypoint(carla.Location(x=245, y=81, z=0)),
+        carla_map.get_waypoint(carla.Location(x=168, y=-207, z=0)),
+        carla_map.get_waypoint(carla.Location(x=148, y=-149, z=6)),
+        carla_map.get_waypoint(carla.Location(x=148, y=-85, z=8)),
+        carla_map.get_waypoint(carla.Location(x=97, y=-77, z=8)),
+        carla_map.get_waypoint(carla.Location(x=85, y=-120, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-20, y=-138, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-8, y=-102, z=0)),
+    ],
+    3: [],
+    4: [
+        carla_map.get_waypoint(carla.Location(x=-5, y=42, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-64, y=-2, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-126, y=42, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-142, y=9, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-100, y=-136, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-16, y=-195, z=0)),
+        carla_map.get_waypoint(carla.Location(x=70, y=-195, z=0)),
+        carla_map.get_waypoint(carla.Location(x=138, y=-195, z=0)),
+        carla_map.get_waypoint(carla.Location(x=221, y=-20, z=0)),
+        carla_map.get_waypoint(carla.Location(x=228, y=41, z=0)),
+        carla_map.get_waypoint(carla.Location(x=187, y=58, z=0)),
+        carla_map.get_waypoint(carla.Location(x=17, y=-128, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-61, y=-129, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-142, y=9, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-100, y=0, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-172, y=-122, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-13, y=-131, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-5, y=-82, z=0)),
+    ],
 }
 scenario_waypoints = WAYPOINT_SETS[phase_id]
-scenario_meta = [
-    ("Prepare to stop", "STOPLIGHT AHEAD"),
-    ("Slow down", "PEDESTRIAN CROSSING"),
-    ("Reduce speed", "SPEED ZONE"),
-]
+SCENARIO_SETS = {
+    1: [
+        "Turn Right at the First Exit",
+        "Turn Left",
+        "Turn Left",
+        "Go Straight",
+        "Turn Right",
+        "Turn Right",
+        "Go Straight",
+        "Turn Left",
+        "Go Straight",
+        "Turn Left",
+        "Turn Right",
+        "Park on the Right Side",
+    ],
+    2: [
+        "Go Straight at the Second Exit",
+        "Turn Right",
+        "Turn Left",
+        "Go Straight",
+        "Turn Left",
+        "Go Straight",
+        "Turn Right",
+        "Turn Right",
+        "Turn Left",
+        "Turn Left",
+        "Park on the Right Side",
+    ],
+    3: [],
+    4: [
+        "Turn Right at the First Exit",
+        "Turn Slightly Left",
+        "Turn Right",
+        "Go Straight",
+        "Turn Left",
+        "Go Straight",
+        "Go Straight",
+        "Go Straight",
+        "Go Straight",
+        "Turn Right",
+        "Turn Left",
+        "Go Straight",
+        "Go Straight",
+        "Turn Right",
+        "Turn Left",
+        "Turn Right",
+        "Turn Right",
+        "Park on the Right Side",
+    ],
+}
+scenario_meta = SCENARIO_SETS[phase_id]
 
 
 # ==============================
@@ -420,6 +502,9 @@ violation_location = None
 # ----------------------------
 start_time = None
 end_time = None
+if waypoint_index < len(scenario_meta):
+    hud.set_direction(scenario_meta[waypoint_index])
+hud.set_arrow(None)
 try:
     start_time = time.time()
     logger.log(phase_id, "START", 0, "PHASE_START", phase_name)
@@ -538,11 +623,9 @@ try:
                 waypoint_index += 1
                 reacted = False
                 hud.set_arrow(None)
+                if waypoint_index < len(scenario_waypoints):
+                    hud.set_direction(scenario_meta[waypoint_index])
             else:
-                dir_text, scenario_text = scenario_meta[waypoint_index]
-                hud.set_direction(dir_text)
-                hud.set_scenario(scenario_text)
-
                 # Only trigger scenario if user traveled buffer distance from previous
                 if (
                     waypoint_index == 1
@@ -658,6 +741,26 @@ except KeyboardInterrupt:
     print("Experiment interrupted by user.")
     print(f"Phase {phase_name} completed. Duration: {elapsed:.2f} seconds.")
     logger.log(phase_id, "STOP", duration, "PHASE_STOP", phase_name)
+    ws_running = False
+    if pedestrian:
+        pedestrian.destroy()
+    logger.close()
+    if camera is not None:
+        camera.stop()
+        camera.destroy()
+    if vehicle is not None:
+        vehicle.destroy()
+    for veh in spawned_vehicles:
+        veh.destroy()
+    for walker in spawned_walkers:
+        walker.destroy()
+    for cam in [left_mirror_cam, right_mirror_cam, rear_mirror_cam]:
+        if cam:
+            cam.stop()
+            cam.destroy()
+
+    pygame.quit()
+    print("Experiment completed, all actors destroyed.")
 
 except Exception as e:
     print("FATAL ERROR:", e)

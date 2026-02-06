@@ -5,8 +5,8 @@
 #include <DFRobotDFPlayerMini.h>
 
 
-const char* ssid     = "DLSU ALTDSI";
-const char* password = "@nimoL@salle";
+const char* ssid     = "DLSU ALTDSI Guest";
+const char* password = "InOurHearts@2025";
 const char* ws_host  = "10.0.0.126"; 
 const uint16_t ws_port = 8765;
 
@@ -133,7 +133,8 @@ void wsEvent(WStype_t type, uint8_t * payload, size_t length) {
         Serial.println("Failed to parse JSON!");
         return;
       }
-
+      
+      int phase = doc["phase"] | 0;
       int speed = doc["speed"] | 0;
       int speed_limit = doc["speed_limit"] | 30;
       bool overspeed = doc["overspeed"] | false;
@@ -141,19 +142,37 @@ void wsEvent(WStype_t type, uint8_t * payload, size_t length) {
 
       speedLimit = speed_limit;
 
-      if (overspeed) {
-        if (speed <= speedLimit + threshold) {
-          startPattern(1); 
-          enqueueTrack(2);
-        } else {
-          startPattern(2); 
-          enqueueTrack(3);
-        }
-      }
+      switch(phase) {
+        case 2:
+          if (overspeed) {
+            enqueueTrack(2);
+          }
+          if (strcmp(alert, "PEDESTRIAN") == 0) {
+            enqueueTrack(1);
+          }
+          break;
 
-      if (strcmp(alert, "PEDESTRIAN") == 0) {
-        startPattern(3); 
-        enqueueTrack(1);
+        case 3:
+          if (overspeed) {
+            startPattern(1);
+          }
+          if (strcmp(alert, "PEDESTRIAN") == 0) {
+            startPattern(2); 
+          }
+          break;
+        case 4:
+          if (overspeed) {
+            startPattern(1);
+            enqueueTrack(2);
+          }
+          if (strcmp(alert, "PEDESTRIAN") == 0) {
+            startPattern(3); 
+            enqueueTrack(1);
+          }
+          break;
+        default:
+          writeMotors(0);
+          break;
       }
 
       Serial.printf("Speed: %d, Limit: %d, Overspeed: %d, Alert: %s\n", speed, speed_limit, overspeed, alert);

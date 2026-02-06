@@ -28,7 +28,7 @@ while True:
                 "Enter phase of study (1 = Baseline, 2 = Assisted-A, 3 = Assisted-H, 4-Assisted-AH): "
             )
         )
-        if phase_id in [1, 4]:
+        if phase_id in [1, 2, 3, 4]:
             break
         else:
             print("Please enter 1, 2, 3 or 4")
@@ -51,7 +51,7 @@ waypoint_index = 0
 CARLA_HOST = "localhost"
 CARLA_PORT = 2000
 PHASE_TIME_LIMIT = 180
-WAYPOINT_RADIUS = 3.0
+WAYPOINT_RADIUS = 8.0
 MIN_START_DISTANCE = 30.0
 SCENARIO_BUFFER_DISTANCE = 80.0
 WINDOW_WIDTH = 3440
@@ -66,6 +66,7 @@ bp_lib = world.get_blueprint_library()
 # ----------------------------
 # WebSocket CONFIG
 # ----------------------------
+WS_ENABLED = phase_id != 1
 WS_HOST = "10.0.0.126"
 WS_PORT = 8765
 SEND_RATE_HZ = 20
@@ -79,15 +80,19 @@ ws_running = True
 # WebSocket SERVER
 # ----------------------------
 async def ws_handler(websocket):
+    print("[WS] Client connected")
     ws_clients.add(websocket)
     try:
         while ws_running:
             await asyncio.sleep(0.1)
     finally:
         ws_clients.remove(websocket)
+        print("[WS] Client disconnected")
 
 
 async def ws_broadcast():
+    if not WS_ENABLED:
+        return
     global cur_speed
     interval = 1.0 / SEND_RATE_HZ
     while ws_running:
@@ -513,8 +518,9 @@ try:
     # --------------------------
     # Start WebSocket server
     # --------------------------
-    ws_thread = threading.Thread(target=start_ws_server, daemon=True)
-    ws_thread.start()
+    if WS_ENABLED:
+        ws_thread = threading.Thread(target=start_ws_server, daemon=True)
+        ws_thread.start()
     while True:
         reacted = False
         hud_cue_time = None
@@ -597,7 +603,7 @@ try:
                 traffic_violation_active = True
         else:
             traffic_violation_active = False
-
+        hud_direction = scenario_meta[waypoint_index]
         # ----------------------------
         # Waypoint guidance
         # ----------------------------
@@ -623,8 +629,9 @@ try:
                 waypoint_index += 1
                 reacted = False
                 hud.set_arrow(None)
+
                 if waypoint_index < len(scenario_waypoints):
-                    hud.set_direction(scenario_meta[waypoint_index])
+                    hud.set_direction(hud_direction)
             else:
                 # Only trigger scenario if user traveled buffer distance from previous
                 if (
@@ -703,7 +710,7 @@ try:
         # ----------------------------
         # Logging HUD cues
         # ----------------------------
-        current_hud_cue = f"{hud_direction}|{hud_scenario}"
+        current_hud_cue = f"{hud_direction}"
         if current_hud_cue != last_hud_cue:
             hud_cue_time = time.time()
             logger.log(phase_id, "HUD", hud.speed_kmh, "HUD_CUE", current_hud_cue)
@@ -726,12 +733,14 @@ try:
         speed = vehicle.get_velocity()
         cur_speed = 3.6 * math.sqrt(speed.x**2 + speed.y**2 + speed.z**2)
         alert = approaching_landmark(world, vehicle)
-        latest_payload = {
-            "speed": round(cur_speed, 2),
-            "speed_limit": int(speed_limit),
-            "overspeed": overspeed,
-            "alert": alert,
-        }
+        if WS_ENABLED:
+            latest_payload = {
+                "phase": phase_id,
+                "speed": round(cur_speed, 2),
+                "speed_limit": int(speed_limit),
+                "overspeed": overspeed,
+                "alert": alert,
+            }
         elapsed = time.time() - start_time
 
         # Optional: could also run phase_manager logic here

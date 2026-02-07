@@ -159,41 +159,6 @@ vehicle.set_simulate_physics(True)
 vehicle.apply_control(carla.VehicleControl(throttle=0.001))
 
 
-# =====================
-# COLLISION CALLBACK
-# =====================
-def collision_callback(actor_type, actor_id, event):
-    other = event.other_actor
-    impulse = event.normal_impulse
-    intensity = (impulse.x**2 + impulse.y**2 + impulse.z**2) ** 0.5
-
-    collision_details = (
-        f"{actor_type} (id={actor_id}) collided with "
-        f"{other.type_id} (id={other.id}) | "
-        f"Intensity={intensity:.2f}\n"
-    )
-    print(collision_details)
-    logger.log(
-        phase_id, "COLLISION", cur_speed, "RED_LIGHT_VIOLATION", collision_details
-    )
-
-
-# =====================
-# ATTACH COLLISION SENSOR
-# =====================
-def attach_collision_sensor(world, actor, actor_type):
-    bp = world.get_blueprint_library().find("sensor.other.collision")
-    sensor = world.spawn_actor(bp, carla.Transform(), attach_to=actor)
-
-    weak_actor = weakref.ref(actor)
-    sensor.listen(
-        lambda event: collision_callback(
-            actor_type, weak_actor().id if weak_actor() else "unknown", event
-        )
-    )
-    return sensor
-
-
 # ----------------------------
 # Spawn traffic (cars + walkers) if none exists
 # ----------------------------
@@ -367,7 +332,7 @@ carla_map = world.get_map()
 # Scenario waypoints (hardcoded, far apart)
 WAYPOINT_SETS = {
     1: [
-        carla_map.get_waypoint(carla.Location(x=-5, y=42, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-8, y=45, z=0)),
         carla_map.get_waypoint(carla.Location(x=-64, y=-2, z=0)),
         carla_map.get_waypoint(carla.Location(x=-85, y=120, z=0)),
         carla_map.get_waypoint(carla.Location(x=-19, y=138, z=0)),
@@ -393,9 +358,30 @@ WAYPOINT_SETS = {
         carla_map.get_waypoint(carla.Location(x=-20, y=-138, z=0)),
         carla_map.get_waypoint(carla.Location(x=-8, y=-102, z=0)),
     ],
-    3: [],
+    3: [
+        carla_map.get_waypoint(carla.Location(x=-8, y=45, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-63, y=-2, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-73, y=-122, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-15, y=-194, z=0)),
+        carla_map.get_waypoint(carla.Location(x=69, y=-190, z=0)),
+        carla_map.get_waypoint(carla.Location(x=78, y=-149, z=7)),
+        carla_map.get_waypoint(carla.Location(x=74, y=-19, z=8)),
+        carla_map.get_waypoint(carla.Location(x=59, y=-4, z=8)),
+        carla_map.get_waypoint(carla.Location(x=216, y=11, z=0)),
+        carla_map.get_waypoint(carla.Location(x=232, y=42, z=0)),
+        carla_map.get_waypoint(carla.Location(x=28, y=191, z=0)),
+        carla_map.get_waypoint(carla.Location(x=5, y=149, z=0)),
+        carla_map.get_waypoint(carla.Location(x=172, y=83, z=0)),
+        carla_map.get_waypoint(carla.Location(x=217, y=63, z=0)),
+        carla_map.get_waypoint(carla.Location(x=246, y=-160, z=0)),
+        carla_map.get_waypoint(carla.Location(x=166, y=-204, z=0)),
+        carla_map.get_waypoint(carla.Location(x=146, y=-150, z=6)),
+        carla_map.get_waypoint(carla.Location(x=97, y=-137, z=8)),
+        carla_map.get_waypoint(carla.Location(x=21, y=-137, z=8)),
+        carla_map.get_waypoint(carla.Location(x=-8, y=-102, z=0)),
+    ],
     4: [
-        carla_map.get_waypoint(carla.Location(x=-5, y=42, z=0)),
+        carla_map.get_waypoint(carla.Location(x=-8, y=45, z=0)),
         carla_map.get_waypoint(carla.Location(x=-64, y=-2, z=0)),
         carla_map.get_waypoint(carla.Location(x=-126, y=42, z=0)),
         carla_map.get_waypoint(carla.Location(x=-142, y=9, z=0)),
@@ -444,7 +430,28 @@ SCENARIO_SETS = {
         "Turn Left",
         "Park on the Right Side",
     ],
-    3: [],
+    3: [
+        "Turn Right at the First Exit",
+        "Turn Right",
+        "Go Straight",
+        "Go Straight",
+        "Turn Right",
+        "Go Straight",
+        "Turn Right",
+        "Make a U-Turn at the U-Turn Slot",
+        "Turn Right",
+        "Go Straight",
+        "Turn Right",
+        "Turn Right",
+        "Turn Right",
+        "Turn Left",
+        "Go Left at the end of the tunnel",
+        "Turn Left",
+        "Turn Right",
+        "Go Straight",
+        "Turn Left",
+        "Park on the Right Side",
+    ],
     4: [
         "Turn Right at the First Exit",
         "Turn Slightly Left",
@@ -489,6 +496,34 @@ def approaching_landmark(world, vehicle, max_distance=25.0):
     return None
 
 
+def spawn_pedestrian_at(world, wp_loc, bp_lib, max_speed=1.2):
+    """Try to spawn a pedestrian near the given waypoint location.
+    Returns the spawned pedestrian actor or None on failure.
+    """
+    ped_bp = random.choice(bp_lib.filter("walker.pedestrian.*"))
+    ped_location = carla.Location(
+        x=wp_loc.x + random.uniform(-2, 2),
+        y=wp_loc.y + random.uniform(-2, 2),
+        z=wp_loc.z,
+    )
+    ped_tf = carla.Transform(ped_location)
+    ped = world.try_spawn_actor(ped_bp, ped_tf)
+    if ped:
+        ped_ctrl_bp = bp_lib.find("controller.ai.walker")
+        ped_controller = world.spawn_actor(
+            ped_ctrl_bp, carla.Transform(), attach_to=ped
+        )
+        ped_controller.start()
+        cross_target = carla.Location(
+            x=wp_loc.x + random.uniform(-5, 5),
+            y=wp_loc.y + random.choice([-5, 5]),
+            z=wp_loc.z,
+        )
+        ped_controller.go_to_location(cross_target)
+        ped_controller.set_max_speed(max_speed)
+    return ped
+
+
 scenario_triggered = [False] * len(scenario_meta)
 
 waypoint_index = 0
@@ -502,6 +537,13 @@ max_speed_during_violation = 0.0
 traffic_violation_active = False
 violation_speed_limit = 0.0
 violation_location = None
+# Reaction logging helpers
+violation_pending = False
+violation_type = None
+violation_start_time = 0.0
+violation_baseline_control = None
+violation_reaction_logged = False
+REACTION_WINDOW = 3.0  # seconds to wait for a reaction
 # ----------------------------
 # Main Loop for Phases
 # ----------------------------
@@ -509,7 +551,6 @@ start_time = None
 end_time = None
 if waypoint_index < len(scenario_meta):
     hud.set_direction(scenario_meta[waypoint_index])
-hud.set_arrow(None)
 try:
     start_time = time.time()
     logger.log(phase_id, "START", 0, "PHASE_START", phase_name)
@@ -585,6 +626,17 @@ try:
                         "RED_LIGHT_VIOLATION",
                         violation_details,
                     )
+                    # start reaction monitoring
+                    violation_pending = True
+                    violation_type = "TRAFFIC_LIGHT"
+                    violation_start_time = time.time()
+                    violation_baseline_control = {
+                        "throttle": control.throttle if control else 0.0,
+                        "brake": control.brake if control else 0.0,
+                        "steer": control.steer if control else 0.0,
+                        "hand_brake": control.hand_brake if control else False,
+                    }
+                    violation_reaction_logged = False
                     traffic_violation_active = True
                     # hud.set_alert("RED LIGHT VIOLATION!")  # Optional: show on HUD
 
@@ -612,26 +664,13 @@ try:
             wp_loc = target_wp.transform.location
             dist = vehicle_loc.distance(wp_loc)
 
-            # ---------- ARROW COMPUTATION ----------
-            vehicle_tf = vehicle.get_transform()
-            forward = vehicle_tf.get_forward_vector()
-            vec = wp_loc - vehicle_tf.location
-            vec_norm = math.sqrt(vec.x**2 + vec.y**2)
-            if vec_norm > 0:
-                vec.x /= vec_norm
-                vec.y /= vec_norm
-                dot = forward.x * vec.x + forward.y * vec.y
-                det = forward.x * vec.y - forward.y * vec.x
-                angle = math.atan2(det, dot)
-                hud.set_arrow(angle)
-
             if dist < WAYPOINT_RADIUS:
                 waypoint_index += 1
                 reacted = False
-                hud.set_arrow(None)
+                pass
 
                 if waypoint_index < len(scenario_waypoints):
-                    hud.set_direction(hud_direction)
+                    hud.set_direction(scenario_meta[waypoint_index])
             else:
                 # Only trigger scenario if user traveled buffer distance from previous
                 if (
@@ -641,36 +680,12 @@ try:
                 ):
                     dist_to_wp = vehicle_loc.distance(wp_loc)
                     if dist_to_wp < TRIGGER_DISTANCE:
-                        ped_bp = random.choice(bp_lib.filter("walker.pedestrian.*"))
-                        ped_location = carla.Location(
-                            x=wp_loc.x + random.uniform(-2, 2),
-                            y=wp_loc.y + random.uniform(-2, 2),
-                            z=wp_loc.z,
-                        )
-                        ped_tf = carla.Transform(ped_location)
-                        pedestrian = world.try_spawn_actor(ped_bp, ped_tf)
+                        pedestrian = spawn_pedestrian_at(world, wp_loc, bp_lib)
                         if pedestrian:
-                            ped_ctrl_bp = bp_lib.find("controller.ai.walker")
-                            ped_controller = world.spawn_actor(
-                                ped_ctrl_bp, carla.Transform(), attach_to=pedestrian
-                            )
-                            ped_controller.start()
-                            cross_target = carla.Location(
-                                x=wp_loc.x + random.uniform(-5, 5),
-                                y=wp_loc.y
-                                + random.choice([-5, 5]),  # left or right side
-                                z=wp_loc.z,
-                            )
-                            ped_controller.go_to_location(cross_target)
-                            ped_controller.set_max_speed(1.2)
-
                             scenario_triggered[waypoint_index] = True
         else:
             hud_direction = "Route complete"
-            hud_scenario = ""
             hud.set_direction(hud_direction)
-            hud.set_scenario(hud_scenario)
-            hud.set_arrow(None)
 
         # ----------------------------
         # SPEED LIMIT (RIGHT HUD)
@@ -686,6 +701,17 @@ try:
                 violation_speed_limit = speed_limit
                 print(violation_speed_limit)
                 violation_location = vehicle.get_location()
+                # start reaction monitoring for speed violation
+                violation_pending = True
+                violation_type = "SPEED_LIMIT"
+                violation_start_time = time.time()
+                violation_baseline_control = {
+                    "throttle": control.throttle if control else 0.0,
+                    "brake": control.brake if control else 0.0,
+                    "steer": control.steer if control else 0.0,
+                    "hand_brake": control.hand_brake if control else False,
+                }
+                violation_reaction_logged = False
             else:
                 max_speed_during_violation = max(max_speed_during_violation, cur_speed)
         else:
@@ -699,6 +725,27 @@ try:
                     details,
                 )
                 print(details)
+                # Log resolution of the violation (driver returned under speed limit)
+                try:
+                    cur_control = {
+                        "throttle": control.throttle if control else 0.0,
+                        "brake": control.brake if control else 0.0,
+                        "steer": control.steer if control else 0.0,
+                        "hand_brake": control.hand_brake if control else False,
+                    }
+                except Exception:
+                    cur_control = {}
+                resolved_time = time.time() - violation_start_time if violation_start_time else 0.0
+                logger.log(
+                    phase_id,
+                    "SPEED_LIMIT",
+                    cur_speed,
+                    "REACTION",
+                    f"action=VIOLATION_RESOLVED|time={resolved_time:.2f}s|reaction_logged={violation_reaction_logged}|control={cur_control}",
+                )
+                # clear pending reaction state
+                violation_pending = False
+                violation_reaction_logged = True
             speed_violation_active = False
             max_speed_during_violation = 0.0
             violation_speed_limit = 0.0
@@ -707,28 +754,59 @@ try:
         # HUD Update
         hud.update(vehicle, control)
 
-        # ----------------------------
-        # Logging HUD cues
-        # ----------------------------
-        current_hud_cue = f"{hud_direction}"
-        if current_hud_cue != last_hud_cue:
-            hud_cue_time = time.time()
-            logger.log(phase_id, "HUD", hud.speed_kmh, "HUD_CUE", current_hud_cue)
-            last_hud_cue = current_hud_cue
-            reacted = False  # Reset reaction for new scenario
+        # Reaction detection: look for user response after a violation
+        if violation_pending and not violation_reaction_logged:
+            now = time.time()
+            elapsed_react = now - violation_start_time
+            cur_control = {
+                "throttle": control.throttle if control else 0.0,
+                "brake": control.brake if control else 0.0,
+                "steer": control.steer if control else 0.0,
+                "hand_brake": control.hand_brake if control else False,
+            }
+            # simple reaction heuristics
+            reaction = None
+            if (
+                cur_control["brake"] - violation_baseline_control.get("brake", 0.0)
+                > 0.1
+            ):
+                reaction = "BRAKE"
+            elif (
+                violation_baseline_control.get("throttle", 0.0)
+                - cur_control["throttle"]
+                > 0.2
+            ):
+                reaction = "REDUCE_THROTTLE"
+            elif (
+                abs(cur_control["steer"] - violation_baseline_control.get("steer", 0.0))
+                > 0.25
+            ):
+                reaction = "STEER_CHANGE"
+            elif cur_control["hand_brake"] and not violation_baseline_control.get(
+                "hand_brake", False
+            ):
+                reaction = "HANDBRAKE"
 
-        # ----------------------------
-        # Reaction logging
-        # ----------------------------
-        if (
-            hud_cue_time
-            and not reacted
-            and hud_scenario in ["PEDESTRIAN CROSSING", "STOPLIGHT AHEAD"]
-        ):
-            if joystick_controller.brake_pressed():
-                rt = time.time() - hud_cue_time
-                logger.log(phase_id, "REACTION", hud.speed_kmh, "BRAKE_RT", rt)
-                reacted = True
+            if reaction:
+                logger.log(
+                    phase_id,
+                    violation_type,
+                    cur_speed,
+                    "REACTION",
+                    f"action={reaction}|time={elapsed_react:.2f}s|control={cur_control}",
+                )
+                violation_reaction_logged = True
+                violation_pending = False
+            elif elapsed_react > REACTION_WINDOW:
+                logger.log(
+                    phase_id,
+                    violation_type,
+                    cur_speed,
+                    "REACTION",
+                    f"action=NO_REACTION|time={elapsed_react:.2f}s|control={cur_control}",
+                )
+                violation_reaction_logged = True
+                violation_pending = False
 
         speed = vehicle.get_velocity()
         cur_speed = 3.6 * math.sqrt(speed.x**2 + speed.y**2 + speed.z**2)

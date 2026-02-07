@@ -21,8 +21,6 @@ class HUD:
 
         self.vehicle_control = None
         self.speed_limit = None
-        self.arrow_angle = None
-
         self.margin = int(40 * self.scale)
 
     def update(self, vehicle, control=None):
@@ -39,23 +37,11 @@ class HUD:
         self.scenario_text = text
 
     def set_arrow(self, angle_rad):
-        self.arrow_angle = angle_rad
+        # Arrow guidance removed; keep method as a no-op for compatibility.
+        return
 
     def set_speed_limit(self, speed):
         self.speed_limit = speed
-
-    def draw_arrow(self, surface):
-        if self.arrow_angle is None:
-            return
-
-        cx, cy = self.width // 2, self.height - 100
-        length = 60
-
-        end_x = cx + length * math.cos(self.arrow_angle)
-        end_y = cy - length * math.sin(self.arrow_angle)
-
-        pygame.draw.line(surface, (255, 255, 0), (cx, cy), (end_x, end_y), 6)
-        pygame.draw.circle(surface, (255, 0, 0), (cx, cy), 6)
 
     def draw(self, surface):
         # Semi-transparent HUD background
@@ -134,6 +120,5 @@ class HUD:
                 render = self.font_indicator.render(text, True, color)
                 hud_surface.blit(render, (self.margin, y))
                 y += render.get_height() + 6
-        self.draw_arrow(hud_surface)
 
         surface.blit(hud_surface, (0, 0))

@@ -1,4 +1,4 @@
-# THSST3-Motorcycle-Experiment-Protocol
+# Wearable Rider Alert System Utilizing Haptic and Audio Feedback for Enhanced Spatial Awareness
 
 1. Download CARLA 0.9.16 from the official GitHub Repository
 2. Extract the zip file to a folder

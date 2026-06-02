@@ -33,6 +33,7 @@ class JoystickController:
         # Cache last axes/buttons state
         self.axes = [0.0] * self.joystick.get_numaxes()
         self.buttons = [0] * self.joystick.get_numbuttons()
+        self.prev_buttons = [0] * self.joystick.get_numbuttons()
 
     def update_inputs(self):
         """Update cached axes and buttons"""
@@ -48,9 +49,7 @@ class JoystickController:
         """Returns a carla.VehicleControl object based on current wheel input"""
         control = carla.VehicleControl()
 
-        pygame.event.pump()  # Update joystick events
-
-        # Axes
+        # Axes (event pump is handled once per frame by the main loop)
         axes = [self.joystick.get_axis(i) for i in range(self.joystick.get_numaxes())]
         buttons = [
             self.joystick.get_button(i) for i in range(self.joystick.get_numbuttons())

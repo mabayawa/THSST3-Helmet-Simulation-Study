@@ -23,10 +23,20 @@ class HUD:
         self.speed_limit = None
         self.margin = int(40 * self.scale)
 
-    def update(self, vehicle, control=None):
-        """Update speed and latest control inputs."""
-        v = vehicle.get_velocity()
-        self.speed_kmh = 3.6 * math.sqrt(v.x**2 + v.y**2 + v.z**2)
+        # Pre-allocated once; cleared at the start of each draw() instead of re-created
+        self._surface = pygame.Surface((width, height), pygame.SRCALPHA)
+
+    def update(self, vehicle, control=None, speed_kmh=None):
+        """Update speed and latest control inputs.
+
+        Pass speed_kmh directly to avoid a redundant vehicle.get_velocity() call
+        when the main loop has already computed it.
+        """
+        if speed_kmh is not None:
+            self.speed_kmh = speed_kmh
+        else:
+            v = vehicle.get_velocity()
+            self.speed_kmh = 3.6 * math.sqrt(v.x**2 + v.y**2 + v.z**2)
         if control is not None:
             self.vehicle_control = control
 
@@ -44,8 +54,7 @@ class HUD:
         self.speed_limit = speed
 
     def draw(self, surface):
-        # Semi-transparent HUD background
-        hud_surface = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
+        hud_surface = self._surface
         hud_surface.fill((0, 0, 0, 0))
 
         # Speedometer

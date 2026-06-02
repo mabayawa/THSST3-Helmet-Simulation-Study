@@ -1,878 +1,705 @@
+"""
+experiment_runner.py — CARLA helmet study experiment runner.
+"""
+
 import sys
 import os
 import random
+import threading
+import asyncio
+import json
+import math
+import time
+
+import numpy as np
+import pygame
+import pygame.surfarray as surfarray
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import carla
-from carla.command import SpawnActor, SetAutopilot, FutureActor, DestroyActor
-import pygame
-import time
-import math
-import asyncio
 import websockets
-import threading
-import weakref
-import json
+
 from logger import ExperimentLogger
-from phase_manager import PhaseManager
 from joystick_controller import JoystickController
 from hud import HUD
 
-# ----------------------------
-# User input for phase
-# ----------------------------
-while True:
-    try:
-        phase_id = int(
-            input(
-                "Enter phase of study (1 = Baseline, 2 = Assisted-A, 3 = Assisted-H, 4-Assisted-AH): "
-            )
-        )
-        if phase_id in [1, 2, 3, 4]:
-            break
-        else:
-            print("Please enter 1, 2, 3 or 4")
-    except ValueError:
-        print("Please enter a number: 1-4")
-
-phase_name = "Baseline"
-if phase_id == 2:
-    phase_name = "Assisted-A"
-elif phase_id == 3:
-    phase_name = "Assisted-H"
-elif phase_id == 4:
-    phase_name = "Assisted-AH"
-
-waypoint_index = 0
-
-# ----------------------------
-# CARLA setup
-# ----------------------------
+# ─── Constants ────────────────────────────────────────────────────────────────
 CARLA_HOST = "localhost"
 CARLA_PORT = 2000
-PHASE_TIME_LIMIT = 180
-WAYPOINT_RADIUS = 8.0
-MIN_START_DISTANCE = 30.0
-SCENARIO_BUFFER_DISTANCE = 80.0
+TM_PORT = 8000
 WINDOW_WIDTH = 3440
 WINDOW_HEIGHT = 1440
-sensors = []
+TARGET_FPS = 60
+VEHICLE_NUM = 30
+WALKER_NUM = 10
 
-client = carla.Client(CARLA_HOST, CARLA_PORT)
-client.set_timeout(10.0)
-world = client.get_world()
-bp_lib = world.get_blueprint_library()
+WAYPOINT_RADIUS = 8.0
+TRIGGER_DISTANCE = 30.0
+TOLERANCE_KMH = 7.0
+TOLERANCE_ACCEL = -1.0
+REACTION_WINDOW = 3.0  # seconds to wait for driver reaction after a violation
 
-# ----------------------------
-# WebSocket CONFIG
-# ----------------------------
-WS_ENABLED = phase_id != 1
 WS_HOST = "10.0.0.126"
 WS_PORT = 8765
 SEND_RATE_HZ = 20
-cur_speed = 0.0
-latest_payload = {}
-ws_clients = set()
-ws_running = True
 
+PHASE_NAMES = {1: "Baseline", 2: "Assisted-A", 3: "Assisted-H", 4: "Assisted-AH"}
 
-# ----------------------------
-# WebSocket SERVER
-# ----------------------------
-async def ws_handler(websocket):
-    print("[WS] Client connected")
-    ws_clients.add(websocket)
-    try:
-        while ws_running:
-            await asyncio.sleep(0.1)
-    finally:
-        ws_clients.remove(websocket)
-        print("[WS] Client disconnected")
-
-
-async def ws_broadcast():
-    if not WS_ENABLED:
-        return
-    global cur_speed
-    interval = 1.0 / SEND_RATE_HZ
-    while ws_running:
-        if ws_clients:
-            msg = json.dumps(latest_payload)
-            await asyncio.gather(
-                *[client.send(msg) for client in ws_clients], return_exceptions=True
-            )
-        await asyncio.sleep(interval)
-
-
-def start_ws_server():
-    async def runner():
-        async with websockets.serve(ws_handler, WS_HOST, WS_PORT):
-            print(f"[WS] Server running on ws://{WS_HOST}:{WS_PORT}")
-            await ws_broadcast()  # keep running
-
-    asyncio.run(runner())
-
-
-# ----------------------------
-# Set synchronous mode
-# ----------------------------
-settings = world.get_settings()
-settings.synchronous_mode = False
-settings.no_rendering_mode = False
-world.apply_settings(settings)
-
-# Traffic Manager
-TM_PORT = 8000
-tm = client.get_trafficmanager(TM_PORT)
-tm.set_synchronous_mode(False)
-tm.set_hybrid_physics_mode(True)
-tm.set_global_distance_to_leading_vehicle(3.0)
-tm.global_percentage_speed_difference(10)  # slightly slower traffic
-tm.set_respawn_dormant_vehicles(True)
-tm.set_random_device_seed(42)
-
-# Spawn motorcycle
-vehicle_bp = (
-    bp_lib.find("vehicle.tesla.model3")
-    if "vehicle.tesla.model3" in [bp.id for bp in bp_lib]
-    else bp_lib.filter("vehicle.*")[0]
-)
-
-spawn_points = world.get_map().get_spawn_points()
-while not spawn_points:
-    print("Waiting for spawn points to load...")
-    time.sleep(0.5)
-    spawn_points = world.get_map().get_spawn_points()
-vehicle = None
-for sp in spawn_points:
-    try:
-        vehicle = world.spawn_actor(vehicle_bp, sp)
-        break
-    except RuntimeError:
-        continue
-
-if vehicle is None:
-    raise RuntimeError("No free spawn point available!")
-
-# Wake up physics
-vehicle.set_simulate_physics(True)
-vehicle.apply_control(carla.VehicleControl(throttle=0.001))
-
-
-# ----------------------------
-# Spawn traffic (cars + walkers) if none exists
-# ----------------------------
-VEHICLE_NUM = 30
-WALKER_NUM = 10
-vehicles = world.get_actors().filter("vehicle.*")
-walkers = world.get_actors().filter("walker.pedestrian.*")
-
-spawned_vehicles = []
-spawned_walkers = []
-
-spawn_points = world.get_map().get_spawn_points()
-vehicle_bps = bp_lib.filter("vehicle.*")
-walker_bps = bp_lib.filter("walker.pedestrian.*")
-for i, sp in enumerate(spawn_points[:VEHICLE_NUM]):
-    bp = vehicle_bps[i % len(vehicle_bps)]
-    veh = world.try_spawn_actor(bp, sp)
-    if veh:
-        veh.set_autopilot(True, TM_PORT)
-        tm.auto_lane_change(veh, True)
-        tm.ignore_lights_percentage(veh, 0)
-        tm.ignore_signs_percentage(veh, 0)
-        tm.ignore_vehicles_percentage(veh, 0)
-        tm.vehicle_percentage_speed_difference(veh, random.randint(-10, 0))
-        spawned_vehicles.append(veh)
-
-walker_list = []
-walker_controllers = []
-for _ in range(WALKER_NUM):
-    loc = world.get_random_location_from_navigation()
-    walker_bp = random.choice(walker_bps)
-    walker = world.try_spawn_actor(walker_bp, carla.Transform(loc))
-    if walker:
-        spawned_walkers.append(walker)
-        # Create walker controller
-        walker_controller_bp = bp_lib.find("controller.ai.walker")
-        walker_controller = world.spawn_actor(
-            walker_controller_bp, carla.Transform(), attach_to=walker
-        )
-        walker_controller.start()
-        walker_controller.go_to_location(random.choice(spawn_points).location)
-        walker_controller.set_max_speed(random.uniform(0.8, 1.4))
-        walker_controllers.append(walker_controller)
-
-
-# ----------------------------
-# Initialize Pygame window
-# ----------------------------
-pygame.init()
-clock = pygame.time.Clock()
-TARGET_FPS = 60
-display = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
-hud = HUD(WINDOW_WIDTH, WINDOW_HEIGHT)
-last_hud_cue = None
-pygame.display.set_caption("CARLA Experiment")
-
-# Attach a camera to the vehicle
-left_mirror_surface = None
-right_mirror_surface = None
-rear_mirror_surface = None
-SIDE_MIRROR_W = 360
-SIDE_MIRROR_H = 240
-REAR_MIRROR_W = 600
-REAR_MIRROR_H = 200
-LEFT_MIRROR_POS = (60, 720)  # left, mid-low
-RIGHT_MIRROR_POS = (WINDOW_WIDTH - 420, 720)  # right, mid-low
-REAR_MIRROR_POS = ((WINDOW_WIDTH - 600) // 2, 120)
-camera_bp = bp_lib.find("sensor.camera.rgb")
-camera_bp.set_attribute("image_size_x", str(WINDOW_WIDTH))
-camera_bp.set_attribute("image_size_y", str(WINDOW_HEIGHT))
-camera_bp.set_attribute("fov", "125")
-camera_transform = carla.Transform(carla.Location(x=1.5, z=2.4))
-camera = world.spawn_actor(camera_bp, camera_transform, attach_to=vehicle)
-
-mirror_bp = bp_lib.find("sensor.camera.rgb")
-mirror_bp.set_attribute("image_size_x", "400")
-mirror_bp.set_attribute("image_size_y", "300")
-mirror_bp.set_attribute("fov", "110")
-
-# Spawn mirror cameras
-left_mirror_tf = carla.Transform(
-    carla.Location(x=0.6, y=-1.05, z=1.35), carla.Rotation(yaw=180)
-)
-left_mirror_cam = world.spawn_actor(mirror_bp, left_mirror_tf, attach_to=vehicle)
-
-right_mirror_tf = carla.Transform(
-    carla.Location(x=0.6, y=1.05, z=1.35), carla.Rotation(yaw=180)
-)
-right_mirror_cam = world.spawn_actor(mirror_bp, right_mirror_tf, attach_to=vehicle)
-
-rear_mirror_tf = carla.Transform(
-    carla.Location(x=-0.1, y=0.0, z=1.55), carla.Rotation(yaw=180)
-)
-rear_mirror_cam = world.spawn_actor(mirror_bp, rear_mirror_tf, attach_to=vehicle)
-
-
-def image_to_surface(image):
-    import numpy as np
-    import pygame.surfarray as surfarray
-
-    arr = np.frombuffer(image.raw_data, dtype=np.uint8)
-    arr = arr.reshape((image.height, image.width, 4))
-    arr = arr[:, :, :3][:, :, ::-1]
-    return surfarray.make_surface(arr.swapaxes(0, 1))
-
-
-# Helper function to display camera images
-def display_image(image, display_surface):
-    import numpy as np
-    import pygame.surfarray as surfarray
-
-    arr = np.frombuffer(image.raw_data, dtype=np.uint8)
-    arr = arr.reshape((image.height, image.width, 4))
-    arr = arr[:, :, :3][:, :, ::-1]
-
-    surf = surfarray.make_surface(arr.swapaxes(0, 1))
-    display_surface.blit(surf, (0, 0))
-    if left_mirror_surface:
-        display_surface.blit(
-            pygame.transform.scale(left_mirror_surface, (360, 240)), (60, 720)
-        )
-
-    if right_mirror_surface:
-        display_surface.blit(
-            pygame.transform.scale(right_mirror_surface, (360, 240)),
-            (WINDOW_WIDTH - 420, 720),
-        )
-
-    if rear_mirror_surface:
-        display_surface.blit(
-            pygame.transform.scale(rear_mirror_surface, (500, 220)),
-            ((WINDOW_WIDTH - 500) // 2, 160),
-        )
-    # Draw HUD last (overlay)
-    hud.draw(display_surface)
-
-    pygame.display.flip()
-
-
-camera.listen(lambda image: display_image(image, display))
-
-left_mirror_cam.listen(
-    lambda img: globals().__setitem__("left_mirror_surface", image_to_surface(img))
-)
-
-right_mirror_cam.listen(
-    lambda img: globals().__setitem__("right_mirror_surface", image_to_surface(img))
-)
-
-rear_mirror_cam.listen(
-    lambda img: globals().__setitem__("rear_mirror_surface", image_to_surface(img))
-)
-
-
-pygame.mixer.pre_init(frequency=44100, size=-16, channels=2, buffer=1024)
-pygame.init()
-engine_sound = pygame.mixer.Sound("sounds/engine_drive.wav")
-engine_sound.set_volume(0.4)
-# Initialize joystick and logger
-# joystick_controller = JoystickController(vehicle, config_path="wheel_config.ini")
-joystick_controller = JoystickController(vehicle)
-logger = ExperimentLogger()
-manager = PhaseManager(world, vehicle, joystick_controller, logger)
-
-
-# ----------------------------
-# Route & Scenarios
-# ----------------------------
-carla_map = world.get_map()
-
-# Scenario waypoints (hardcoded, far apart)
-WAYPOINT_SETS = {
-    1: [
-        carla_map.get_waypoint(carla.Location(x=-8, y=45, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-64, y=-2, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-85, y=120, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-19, y=138, z=0)),
-        carla_map.get_waypoint(carla.Location(x=173, y=80, z=0)),
-        carla_map.get_waypoint(carla.Location(x=217, y=63, z=0)),
-        carla_map.get_waypoint(carla.Location(x=20, y=193, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-77, y=148, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-143, y=8, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-100, y=-136, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-14, y=-193, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-7, y=-91, z=0)),
-    ],
-    2: [
-        carla_map.get_waypoint(carla.Location(x=-8, y=45, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-12, y=118, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-62, y=131, z=0)),
-        carla_map.get_waypoint(carla.Location(x=245, y=81, z=0)),
-        carla_map.get_waypoint(carla.Location(x=168, y=-207, z=0)),
-        carla_map.get_waypoint(carla.Location(x=148, y=-149, z=6)),
-        carla_map.get_waypoint(carla.Location(x=148, y=-85, z=8)),
-        carla_map.get_waypoint(carla.Location(x=97, y=-77, z=8)),
-        carla_map.get_waypoint(carla.Location(x=85, y=-120, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-20, y=-138, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-8, y=-102, z=0)),
-    ],
-    3: [
-        carla_map.get_waypoint(carla.Location(x=-8, y=45, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-63, y=-2, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-73, y=-122, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-15, y=-194, z=0)),
-        carla_map.get_waypoint(carla.Location(x=69, y=-190, z=0)),
-        carla_map.get_waypoint(carla.Location(x=78, y=-149, z=7)),
-        carla_map.get_waypoint(carla.Location(x=74, y=-19, z=8)),
-        carla_map.get_waypoint(carla.Location(x=59, y=-4, z=8)),
-        carla_map.get_waypoint(carla.Location(x=216, y=11, z=0)),
-        carla_map.get_waypoint(carla.Location(x=232, y=42, z=0)),
-        carla_map.get_waypoint(carla.Location(x=28, y=191, z=0)),
-        carla_map.get_waypoint(carla.Location(x=5, y=149, z=0)),
-        carla_map.get_waypoint(carla.Location(x=172, y=83, z=0)),
-        carla_map.get_waypoint(carla.Location(x=217, y=63, z=0)),
-        carla_map.get_waypoint(carla.Location(x=246, y=-160, z=0)),
-        carla_map.get_waypoint(carla.Location(x=166, y=-204, z=0)),
-        carla_map.get_waypoint(carla.Location(x=146, y=-150, z=6)),
-        carla_map.get_waypoint(carla.Location(x=97, y=-137, z=8)),
-        carla_map.get_waypoint(carla.Location(x=21, y=-137, z=8)),
-        carla_map.get_waypoint(carla.Location(x=-8, y=-102, z=0)),
-    ],
-    4: [
-        carla_map.get_waypoint(carla.Location(x=-8, y=45, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-64, y=-2, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-126, y=42, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-142, y=9, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-100, y=-136, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-16, y=-195, z=0)),
-        carla_map.get_waypoint(carla.Location(x=70, y=-195, z=0)),
-        carla_map.get_waypoint(carla.Location(x=138, y=-195, z=0)),
-        carla_map.get_waypoint(carla.Location(x=221, y=-20, z=0)),
-        carla_map.get_waypoint(carla.Location(x=228, y=41, z=0)),
-        carla_map.get_waypoint(carla.Location(x=187, y=58, z=0)),
-        carla_map.get_waypoint(carla.Location(x=17, y=-128, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-61, y=-129, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-142, y=9, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-100, y=0, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-172, y=-122, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-13, y=-131, z=0)),
-        carla_map.get_waypoint(carla.Location(x=-5, y=-82, z=0)),
-    ],
-}
-scenario_waypoints = WAYPOINT_SETS[phase_id]
+# ─── Route / scenario data ────────────────────────────────────────────────────
 SCENARIO_SETS = {
     1: [
-        "Turn Right at the First Exit",
-        "Turn Left",
-        "Turn Left",
-        "Go Straight",
-        "Turn Right",
-        "Turn Right",
-        "Go Straight",
-        "Turn Left",
-        "Go Straight",
-        "Turn Left",
-        "Turn Right",
-        "Park on the Right Side",
+        "Turn Right at the First Exit", "Turn Left", "Turn Left", "Go Straight",
+        "Turn Right", "Turn Right", "Go Straight", "Turn Left", "Go Straight",
+        "Turn Left", "Turn Right", "Park on the Right Side",
     ],
     2: [
-        "Go Straight at the Second Exit",
-        "Turn Right",
-        "Turn Left",
-        "Go Straight",
-        "Turn Left",
-        "Go Straight",
-        "Turn Right",
-        "Turn Right",
-        "Turn Left",
-        "Turn Left",
-        "Park on the Right Side",
+        "Go Straight at the Second Exit", "Turn Right", "Turn Left", "Go Straight",
+        "Turn Left", "Go Straight", "Turn Right", "Turn Right", "Turn Left",
+        "Turn Left", "Park on the Right Side",
     ],
     3: [
-        "Turn Right at the First Exit",
-        "Turn Right",
-        "Go Straight",
-        "Go Straight",
-        "Turn Right",
-        "Go Straight",
-        "Turn Right",
-        "Make a U-Turn at the U-Turn Slot",
-        "Turn Right",
-        "Go Straight",
-        "Turn Right",
-        "Turn Right",
-        "Turn Right",
-        "Turn Left",
-        "Go Left at the end of the tunnel",
-        "Turn Left",
-        "Turn Right",
-        "Go Straight",
-        "Turn Left",
-        "Park on the Right Side",
+        "Turn Right at the First Exit", "Turn Right", "Go Straight", "Go Straight",
+        "Turn Right", "Go Straight", "Turn Right", "Make a U-Turn at the U-Turn Slot",
+        "Turn Right", "Go Straight", "Turn Right", "Turn Right", "Turn Right",
+        "Turn Left", "Go Left at the end of the tunnel", "Turn Left", "Turn Right",
+        "Go Straight", "Turn Left", "Park on the Right Side",
     ],
     4: [
-        "Turn Right at the First Exit",
-        "Turn Slightly Left",
-        "Turn Right",
-        "Go Straight",
-        "Turn Left",
-        "Go Straight",
-        "Go Straight",
-        "Go Straight",
-        "Go Straight",
-        "Turn Right",
-        "Turn Left",
-        "Go Straight",
-        "Go Straight",
-        "Turn Right",
-        "Turn Left",
-        "Turn Right",
-        "Turn Right",
-        "Park on the Right Side",
+        "Turn Right at the First Exit", "Turn Slightly Left", "Turn Right", "Go Straight",
+        "Turn Left", "Go Straight", "Go Straight", "Go Straight", "Go Straight",
+        "Turn Right", "Turn Left", "Go Straight", "Go Straight", "Turn Right",
+        "Turn Left", "Turn Right", "Turn Right", "Park on the Right Side",
     ],
 }
-scenario_meta = SCENARIO_SETS[phase_id]
+
+# Raw (x, y, z) tuples; converted to carla.Waypoint after connecting
+WAYPOINT_LOCS = {
+    1: [
+        (-8, 45, 0), (-64, -2, 0), (-85, 120, 0), (-19, 138, 0),
+        (173, 80, 0), (217, 63, 0), (20, 193, 0), (-77, 148, 0),
+        (-143, 8, 0), (-100, -136, 0), (-14, -193, 0), (-7, -91, 0),
+    ],
+    2: [
+        (-8, 45, 0), (-12, 118, 0), (-62, 131, 0), (245, 81, 0),
+        (168, -207, 0), (148, -149, 6), (148, -85, 8), (97, -77, 8),
+        (85, -120, 0), (-20, -138, 0), (-8, -102, 0),
+    ],
+    3: [
+        (-8, 45, 0), (-63, -2, 0), (-73, -122, 0), (-15, -194, 0),
+        (69, -190, 0), (78, -149, 7), (74, -19, 8), (59, -4, 8),
+        (216, 11, 0), (232, 42, 0), (28, 191, 0), (5, 149, 0),
+        (172, 83, 0), (217, 63, 0), (246, -160, 0), (166, -204, 0),
+        (146, -150, 6), (97, -137, 8), (21, -137, 8), (-8, -102, 0),
+    ],
+    4: [
+        (-8, 45, 0), (-64, -2, 0), (-126, 42, 0), (-142, 9, 0),
+        (-100, -136, 0), (-16, -195, 0), (70, -195, 0), (138, -195, 0),
+        (221, -20, 0), (228, 41, 0), (187, 58, 0), (17, -128, 0),
+        (-61, -129, 0), (-142, 9, 0), (-100, 0, 0), (-172, -122, 0),
+        (-13, -131, 0), (-5, -82, 0),
+    ],
+}
 
 
-# ==============================
-# UTILS
-# ==============================
-def approaching_landmark(world, vehicle, max_distance=25.0):
+def build_waypoints(carla_map, phase_id):
+    return [
+        carla_map.get_waypoint(carla.Location(x=x, y=y, z=z))
+        for x, y, z in WAYPOINT_LOCS[phase_id]
+    ]
+
+
+# ─── CameraManager ────────────────────────────────────────────────────────────
+
+class CameraManager:
     """
-    Detects pedestrian crossing / junction / stoplight ahead
+    Owns all RGB cameras. Callbacks run on CARLA threads: they only convert raw
+    image bytes to a pygame Surface and store the result. The main loop calls
+    render() which blits the latest surfaces and flips — all display operations
+    stay on the main thread.
     """
-    vehicle_loc = vehicle.get_location()
-    vehicle_wp = world.get_map().get_waypoint(vehicle_loc)
 
-    landmarks = world.get_map().get_all_landmarks()
-    for lm in landmarks:
-        lm_type = lm.type.lower()
-        if any(k in lm_type for k in ["crosswalk", "stop", "trafficlight"]):
-            if vehicle_loc.distance(lm.transform.location) < max_distance:
-                return "PEDESTRIAN"
+    LEFT_MIRROR_SIZE = (360, 240)
+    RIGHT_MIRROR_SIZE = (360, 240)
+    REAR_MIRROR_SIZE = (500, 220)
 
-    return None
+    def __init__(self, world, vehicle, display_width, display_height, bp_lib):
+        self._lock = threading.Lock()
+        self._surfaces = {"main": None, "left": None, "right": None, "rear": None}
+        self._cameras = []
+
+        self.left_pos = (60, 720)
+        self.right_pos = (display_width - 420, 720)
+        self.rear_pos = ((display_width - self.REAR_MIRROR_SIZE[0]) // 2, 160)
+
+        self._spawn_cameras(world, vehicle, display_width, display_height, bp_lib)
+
+    @staticmethod
+    def _to_surface(image):
+        arr = np.frombuffer(image.raw_data, dtype=np.uint8)
+        arr = arr.reshape((image.height, image.width, 4))[:, :, :3][:, :, ::-1]
+        return surfarray.make_surface(arr.swapaxes(0, 1))
+
+    def _store(self, key, surface):
+        with self._lock:
+            self._surfaces[key] = surface
+
+    def _make_camera(self, world, vehicle, bp_lib, width, height, fov, transform):
+        bp = bp_lib.find("sensor.camera.rgb")
+        bp.set_attribute("image_size_x", str(width))
+        bp.set_attribute("image_size_y", str(height))
+        bp.set_attribute("fov", str(fov))
+        cam = world.spawn_actor(bp, transform, attach_to=vehicle)
+        self._cameras.append(cam)
+        return cam
+
+    def _spawn_cameras(self, world, vehicle, width, height, bp_lib):
+        main = self._make_camera(
+            world, vehicle, bp_lib, width, height, 125,
+            carla.Transform(carla.Location(x=1.5, z=2.4)),
+        )
+        main.listen(lambda img: self._store("main", self._to_surface(img)))
+
+        lw, lh = self.LEFT_MIRROR_SIZE
+        left = self._make_camera(
+            world, vehicle, bp_lib, lw, lh, 110,
+            carla.Transform(carla.Location(x=0.6, y=-1.05, z=1.35), carla.Rotation(yaw=180)),
+        )
+        left.listen(lambda img: self._store("left", self._to_surface(img)))
+
+        rw, rh = self.RIGHT_MIRROR_SIZE
+        right = self._make_camera(
+            world, vehicle, bp_lib, rw, rh, 110,
+            carla.Transform(carla.Location(x=0.6, y=1.05, z=1.35), carla.Rotation(yaw=180)),
+        )
+        right.listen(lambda img: self._store("right", self._to_surface(img)))
+
+        rew, reh = self.REAR_MIRROR_SIZE
+        rear = self._make_camera(
+            world, vehicle, bp_lib, rew, reh, 110,
+            carla.Transform(carla.Location(x=-0.1, y=0.0, z=1.55), carla.Rotation(yaw=180)),
+        )
+        rear.listen(lambda img: self._store("rear", self._to_surface(img)))
+
+    def render(self, display, hud):
+        """Blit all camera surfaces and draw HUD. Must be called from main thread."""
+        with self._lock:
+            main = self._surfaces["main"]
+            left = self._surfaces["left"]
+            right = self._surfaces["right"]
+            rear = self._surfaces["rear"]
+
+        if main is None:
+            return
+
+        display.blit(main, (0, 0))
+        if left:
+            display.blit(left, self.left_pos)
+        if right:
+            display.blit(right, self.right_pos)
+        if rear:
+            display.blit(rear, self.rear_pos)
+
+        hud.draw(display)
+        pygame.display.flip()
+
+    def destroy(self):
+        for cam in self._cameras:
+            try:
+                cam.stop()
+                cam.destroy()
+            except Exception:
+                pass
+
+
+# ─── ViolationTracker ─────────────────────────────────────────────────────────
+
+class ViolationTracker:
+    """Detects speed and traffic-light violations; measures driver reaction time."""
+
+    def __init__(self, logger, phase_id):
+        self._log = logger
+        self._phase = phase_id
+
+        self._speed_active = False
+        self._speed_max = 0.0
+        self._speed_limit_at_viol = 0.0
+        self._speed_loc = None
+
+        self._traffic_active = False
+
+        self._react_pending = False
+        self._react_type = None
+        self._react_start = 0.0
+        self._react_baseline = {}
+        self._react_logged = False
+
+    def update(self, vehicle, control, cur_speed):
+        """Call once per frame. Returns the current speed limit."""
+        speed_limit = vehicle.get_speed_limit()
+        self._check_traffic_light(vehicle, control, cur_speed)
+        self._check_speed(vehicle, control, cur_speed, speed_limit)
+        self._check_reaction(control, cur_speed)
+        return speed_limit
+
+    @staticmethod
+    def _snapshot(control):
+        return {
+            "throttle": control.throttle if control else 0.0,
+            "brake": control.brake if control else 0.0,
+            "steer": control.steer if control else 0.0,
+            "hand_brake": control.hand_brake if control else False,
+        }
+
+    def _arm_reaction(self, viol_type, control):
+        self._react_pending = True
+        self._react_type = viol_type
+        self._react_start = time.time()
+        self._react_baseline = self._snapshot(control)
+        self._react_logged = False
+
+    def _check_traffic_light(self, vehicle, control, cur_speed):
+        if not vehicle.is_at_traffic_light():
+            self._traffic_active = False
+            return
+
+        state = vehicle.get_traffic_light_state()
+        accel = vehicle.get_acceleration()
+        fwd = vehicle.get_transform().get_forward_vector()
+        long_accel = accel.x * fwd.x + accel.y * fwd.y + accel.z * fwd.z
+
+        if (state == carla.TrafficLightState.Red
+                and cur_speed > TOLERANCE_KMH
+                and long_accel > TOLERANCE_ACCEL
+                and not self._traffic_active):
+            self._log.log(self._phase, "TRAFFIC_LIGHT", cur_speed,
+                          "RED_LIGHT_VIOLATION", f"at {vehicle.get_location()}")
+            self._arm_reaction("TRAFFIC_LIGHT", control)
+            self._traffic_active = True
+
+        elif (state == carla.TrafficLightState.Yellow
+              and cur_speed > TOLERANCE_KMH
+              and not self._traffic_active):
+            self._log.log(self._phase, "TRAFFIC_LIGHT", cur_speed,
+                          "YELLOW_LIGHT_PASS", f"at {vehicle.get_location()}")
+            self._traffic_active = True
+
+    def _check_speed(self, vehicle, control, cur_speed, speed_limit):
+        overspeed = cur_speed > speed_limit + TOLERANCE_KMH
+        if overspeed:
+            if not self._speed_active:
+                self._speed_active = True
+                self._speed_max = cur_speed
+                self._speed_limit_at_viol = speed_limit
+                self._speed_loc = vehicle.get_location()
+                self._arm_reaction("SPEED_LIMIT", control)
+            else:
+                self._speed_max = max(self._speed_max, cur_speed)
+        elif self._speed_active:
+            details = (f"Speed {self._speed_max:.2f} km/h > limit "
+                       f"{self._speed_limit_at_viol:.2f} km/h at {self._speed_loc}")
+            self._log.log(self._phase, "SPEED_LIMIT", self._speed_max, "SPEED_VIOLATION", details)
+            resolved = time.time() - self._react_start
+            self._log.log(
+                self._phase, "SPEED_LIMIT", cur_speed, "REACTION",
+                f"action=VIOLATION_RESOLVED|time={resolved:.2f}s|"
+                f"reaction_logged={self._react_logged}|control={self._snapshot(control)}",
+            )
+            self._react_pending = False
+            self._react_logged = True
+            self._speed_active = False
+            self._speed_max = 0.0
+
+    def _check_reaction(self, control, cur_speed):
+        if not self._react_pending or self._react_logged:
+            return
+
+        elapsed = time.time() - self._react_start
+        cur = self._snapshot(control)
+        base = self._react_baseline
+
+        reaction = None
+        if cur["brake"] - base.get("brake", 0.0) > 0.1:
+            reaction = "BRAKE"
+        elif base.get("throttle", 0.0) - cur["throttle"] > 0.2:
+            reaction = "REDUCE_THROTTLE"
+        elif abs(cur["steer"] - base.get("steer", 0.0)) > 0.25:
+            reaction = "STEER_CHANGE"
+        elif cur["hand_brake"] and not base.get("hand_brake", False):
+            reaction = "HANDBRAKE"
+        elif elapsed > REACTION_WINDOW:
+            reaction = "NO_REACTION"
+
+        if reaction:
+            self._log.log(
+                self._phase, self._react_type, cur_speed, "REACTION",
+                f"action={reaction}|time={elapsed:.2f}s|control={cur}",
+            )
+            self._react_logged = True
+            self._react_pending = False
+
+
+# ─── WaypointNavigator ────────────────────────────────────────────────────────
+
+class WaypointNavigator:
+    """Tracks waypoint progress and triggers per-waypoint scenario events."""
+
+    def __init__(self, world, vehicle, waypoints, scenario_meta, hud, bp_lib):
+        self._world = world
+        self._vehicle = vehicle
+        self._waypoints = waypoints
+        self._meta = scenario_meta
+        self._hud = hud
+        self._bp_lib = bp_lib
+
+        self._index = 0
+        self._triggered = [False] * len(scenario_meta)
+        self._pedestrian = None
+
+        if self._meta:
+            self._hud.set_direction(self._meta[0])
+
+    def update(self, vehicle_loc):
+        if self._index >= len(self._waypoints):
+            self._hud.set_direction("Route complete")
+            return
+
+        wp_loc = self._waypoints[self._index].transform.location
+        dist = vehicle_loc.distance(wp_loc)
+
+        if dist < WAYPOINT_RADIUS:
+            self._index += 1
+            if self._index < len(self._meta):
+                self._hud.set_direction(self._meta[self._index])
+        elif (self._index == 1
+              and self._pedestrian is None
+              and not self._triggered[self._index]
+              and dist < TRIGGER_DISTANCE):
+            self._pedestrian = spawn_pedestrian_at(self._world, wp_loc, self._bp_lib)
+            if self._pedestrian:
+                self._triggered[self._index] = True
+
+    def destroy(self):
+        if self._pedestrian:
+            try:
+                self._pedestrian.destroy()
+            except Exception:
+                pass
+            self._pedestrian = None
+
+
+# ─── WSServer ─────────────────────────────────────────────────────────────────
+
+class WSServer:
+    """WebSocket server that broadcasts a payload dict to all connected clients."""
+
+    def __init__(self, host, port):
+        self._host = host
+        self._port = port
+        self._payload = {}
+        self._clients = set()
+        self._running = True
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def update_payload(self, payload):
+        self._payload = payload
+
+    def stop(self):
+        self._running = False
+
+    def _run(self):
+        asyncio.run(self._server_main())
+
+    async def _server_main(self):
+        async with websockets.serve(self._handle, self._host, self._port):
+            print(f"[WS] Server on ws://{self._host}:{self._port}")
+            await self._broadcast_loop()
+
+    async def _handle(self, websocket):
+        print("[WS] Client connected")
+        self._clients.add(websocket)
+        try:
+            while self._running:
+                await asyncio.sleep(0.1)
+        finally:
+            self._clients.discard(websocket)
+            print("[WS] Client disconnected")
+
+    async def _broadcast_loop(self):
+        interval = 1.0 / SEND_RATE_HZ
+        while self._running:
+            if self._clients and self._payload:
+                msg = json.dumps(self._payload)
+                await asyncio.gather(
+                    *[c.send(msg) for c in self._clients], return_exceptions=True
+                )
+            await asyncio.sleep(interval)
+
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+def get_phase_input():
+    while True:
+        try:
+            phase_id = int(input(
+                "Enter phase of study (1=Baseline, 2=Assisted-A, 3=Assisted-H, 4=Assisted-AH): "
+            ))
+            if phase_id in (1, 2, 3, 4):
+                return phase_id
+            print("Please enter 1, 2, 3, or 4.")
+        except ValueError:
+            print("Please enter a number.")
+
+
+def spawn_ego_vehicle(world, bp_lib):
+    vehicle_bp = next(
+        (bp for bp in bp_lib if bp.id == "vehicle.tesla.model3"),
+        bp_lib.filter("vehicle.*")[0],
+    )
+    for sp in world.get_map().get_spawn_points():
+        try:
+            v = world.spawn_actor(vehicle_bp, sp)
+            v.set_simulate_physics(True)
+            v.apply_control(carla.VehicleControl(throttle=0.001))
+            return v
+        except RuntimeError:
+            continue
+    raise RuntimeError("No free spawn point available!")
+
+
+def spawn_traffic(world, client, tm, bp_lib, spawn_points):
+    vehicle_bps = bp_lib.filter("vehicle.*")
+    walker_bps = bp_lib.filter("walker.pedestrian.*")
+    spawned_vehicles = []
+    spawned_walkers = []
+
+    # Batch-spawn NPC vehicles in a single round-trip
+    batch = [
+        carla.command.SpawnActor(vehicle_bps[i % len(vehicle_bps)], sp).then(
+            carla.command.SetAutopilot(carla.command.FutureActor, True, TM_PORT)
+        )
+        for i, sp in enumerate(spawn_points[:VEHICLE_NUM])
+    ]
+    for res in client.apply_batch_sync(batch, False):
+        if not res.error:
+            actor = world.get_actor(res.actor_id)
+            if actor:
+                tm.auto_lane_change(actor, True)
+                tm.ignore_lights_percentage(actor, 0)
+                tm.ignore_signs_percentage(actor, 0)
+                tm.ignore_vehicles_percentage(actor, 0)
+                tm.vehicle_percentage_speed_difference(actor, random.randint(-10, 0))
+                spawned_vehicles.append(actor)
+
+    ctrl_bp = bp_lib.find("controller.ai.walker")
+    for _ in range(WALKER_NUM):
+        loc = world.get_random_location_from_navigation()
+        walker = world.try_spawn_actor(random.choice(walker_bps), carla.Transform(loc))
+        if walker:
+            ctrl = world.spawn_actor(ctrl_bp, carla.Transform(), attach_to=walker)
+            ctrl.start()
+            ctrl.go_to_location(random.choice(spawn_points).location)
+            ctrl.set_max_speed(random.uniform(0.8, 1.4))
+            spawned_walkers.append((walker, ctrl))
+
+    return spawned_vehicles, spawned_walkers
 
 
 def spawn_pedestrian_at(world, wp_loc, bp_lib, max_speed=1.2):
-    """Try to spawn a pedestrian near the given waypoint location.
-    Returns the spawned pedestrian actor or None on failure.
-    """
     ped_bp = random.choice(bp_lib.filter("walker.pedestrian.*"))
-    ped_location = carla.Location(
+    loc = carla.Location(
         x=wp_loc.x + random.uniform(-2, 2),
         y=wp_loc.y + random.uniform(-2, 2),
         z=wp_loc.z,
     )
-    ped_tf = carla.Transform(ped_location)
-    ped = world.try_spawn_actor(ped_bp, ped_tf)
+    ped = world.try_spawn_actor(ped_bp, carla.Transform(loc))
     if ped:
-        ped_ctrl_bp = bp_lib.find("controller.ai.walker")
-        ped_controller = world.spawn_actor(
-            ped_ctrl_bp, carla.Transform(), attach_to=ped
-        )
-        ped_controller.start()
-        cross_target = carla.Location(
+        ctrl_bp = bp_lib.find("controller.ai.walker")
+        ctrl = world.spawn_actor(ctrl_bp, carla.Transform(), attach_to=ped)
+        ctrl.start()
+        ctrl.go_to_location(carla.Location(
             x=wp_loc.x + random.uniform(-5, 5),
             y=wp_loc.y + random.choice([-5, 5]),
             z=wp_loc.z,
-        )
-        ped_controller.go_to_location(cross_target)
-        ped_controller.set_max_speed(max_speed)
+        ))
+        ctrl.set_max_speed(max_speed)
     return ped
 
 
-scenario_triggered = [False] * len(scenario_meta)
+def check_landmark_ahead(vehicle_loc, cached_landmarks, max_distance=25.0):
+    """Scan pre-fetched landmark list — no map query per frame."""
+    for lm in cached_landmarks:
+        lm_type = lm.type.lower()
+        if any(k in lm_type for k in ("crosswalk", "stop", "trafficlight")):
+            if vehicle_loc.distance(lm.transform.location) < max_distance:
+                return "PEDESTRIAN"
+    return None
 
-waypoint_index = 0
-pedestrian = None
-ped_spawned = False
-TRIGGER_DISTANCE = 30.0
-TOLERANCE_KMH = 7.0
-TOLERANCE_ACCEL = -1.0
-speed_violation_active = False
-max_speed_during_violation = 0.0
-traffic_violation_active = False
-violation_speed_limit = 0.0
-violation_location = None
-# Reaction logging helpers
-violation_pending = False
-violation_type = None
-violation_start_time = 0.0
-violation_baseline_control = None
-violation_reaction_logged = False
-REACTION_WINDOW = 3.0  # seconds to wait for a reaction
-# ----------------------------
-# Main Loop for Phases
-# ----------------------------
-start_time = None
-end_time = None
-if waypoint_index < len(scenario_meta):
-    hud.set_direction(scenario_meta[waypoint_index])
-try:
+
+# ─── Main ─────────────────────────────────────────────────────────────────────
+
+def main():
+    phase_id = get_phase_input()
+    phase_name = PHASE_NAMES[phase_id]
+
+    # CARLA
+    client = carla.Client(CARLA_HOST, CARLA_PORT)
+    client.set_timeout(10.0)
+    world = client.get_world()
+    bp_lib = world.get_blueprint_library()
+
+    settings = world.get_settings()
+    settings.synchronous_mode = False
+    settings.no_rendering_mode = False
+    world.apply_settings(settings)
+
+    tm = client.get_trafficmanager(TM_PORT)
+    tm.set_synchronous_mode(False)
+    tm.set_hybrid_physics_mode(True)
+    tm.set_global_distance_to_leading_vehicle(3.0)
+    tm.global_percentage_speed_difference(10)
+    tm.set_respawn_dormant_vehicles(True)
+    tm.set_random_device_seed(42)
+
+    vehicle = spawn_ego_vehicle(world, bp_lib)
+    spawn_points = world.get_map().get_spawn_points()
+    spawned_vehicles, spawned_walkers = spawn_traffic(world, client, tm, bp_lib, spawn_points)
+
+    # Pygame — pre_init must come before init
+    pygame.mixer.pre_init(frequency=44100, size=-16, channels=2, buffer=1024)
+    pygame.init()
+    clock = pygame.time.Clock()
+    display = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
+    pygame.display.set_caption("CARLA Experiment")
+    hud = HUD(WINDOW_WIDTH, WINDOW_HEIGHT)
+
+    camera_manager = CameraManager(world, vehicle, WINDOW_WIDTH, WINDOW_HEIGHT, bp_lib)
+
+    try:
+        engine_sound = pygame.mixer.Sound("sounds/engine_drive.wav")
+        engine_sound.set_volume(0.4)
+    except Exception:
+        engine_sound = None
+        print("[WARN] engine_drive.wav not found — running without audio.")
+
+    joystick_controller = JoystickController(vehicle)
+    logger = ExperimentLogger()
+
+    carla_map = world.get_map()
+    waypoints = build_waypoints(carla_map, phase_id)
+    scenario_meta = SCENARIO_SETS[phase_id]
+
+    # Cache landmark list once — the map never changes during the session
+    cached_landmarks = carla_map.get_all_landmarks()
+
+    violation_tracker = ViolationTracker(logger, phase_id)
+    waypoint_navigator = WaypointNavigator(world, vehicle, waypoints, scenario_meta, hud, bp_lib)
+    ws_server = WSServer(WS_HOST, WS_PORT) if phase_id != 1 else None
+
+    # ── Main loop ─────────────────────────────────────────────────────────────
     start_time = time.time()
+    last_audio_update = 0.0
+
+    if engine_sound:
+        engine_sound.play(loops=-1)
+
     logger.log(phase_id, "START", 0, "PHASE_START", phase_name)
     print(f"Starting Phase {phase_id} ({phase_name})")
-    elapsed = 0.0
-    # --------------------------
-    # Start WebSocket server
-    # --------------------------
-    if WS_ENABLED:
-        ws_thread = threading.Thread(target=start_ws_server, daemon=True)
-        ws_thread.start()
-    while True:
-        reacted = False
-        hud_cue_time = None
-        last_hud_cue = None
-        hud_direction = ""
-        hud_scenario = ""
-        engine_sound.play(loops=-1)
-        last_audio_update = 0
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT or (
-                event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE
-            ):
-                end_time = time.time()
-                duration = end_time - start_time
-                print(
-                    f"Phase {phase_name} completed. Duration: {duration:.2f} seconds."
-                )
-                logger.log(phase_id, "STOP", duration, "PHASE_STOP", phase_name)
-                raise KeyboardInterrupt
 
-        clock.tick_busy_loop(60)
-        world.wait_for_tick()
-        pygame.event.pump()  # Keep pygame responsive
-        control = joystick_controller.get_control()  # Apply joystick inputs
-        vehicle.apply_control(control)
+    try:
+        while True:
+            # 1. Process events — one pump per frame, covers keyboard + joystick
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT or (
+                    event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE
+                ):
+                    raise KeyboardInterrupt
 
-        vehicle_loc = vehicle.get_location()
-        speed = vehicle.get_velocity()
-        cur_speed = 3.6 * math.sqrt(speed.x**2 + speed.y**2 + speed.z**2)
-        if time.time() - last_audio_update > 0.1:
-            volume = min(1.0, cur_speed / 80.0)
-            engine_sound.set_volume(volume)
-            last_audio_update = time.time()
+            # 2. Advance simulation and cap frame rate
+            world.wait_for_tick()
+            clock.tick(TARGET_FPS)
 
-        # ----------------------------
-        # Traffic light violation check
-        # ----------------------------
-        if vehicle.is_at_traffic_light():
-            tl_state = vehicle.get_traffic_light_state()  # RED, YELLOW, GREEN, UNKNOWN
-            accel = vehicle.get_acceleration()
-            tf = vehicle.get_transform()
-            forward = tf.get_forward_vector()
-            longitudinal_accel = (
-                accel.x * forward.x + accel.y * forward.y + accel.z * forward.z
-            )
+            # 3. Read controls and apply them
+            control = joystick_controller.get_control()
+            vehicle.apply_control(control)
 
-            if (
-                tl_state == carla.TrafficLightState.Red
-                and cur_speed > TOLERANCE_KMH
-                and longitudinal_accel > TOLERANCE_ACCEL
-            ):
-                if not traffic_violation_active:
-                    # Vehicle running a red light
-                    violation_details = (
-                        f"TrafficLight Violation at {vehicle.get_location()}"
-                    )
-                    print(violation_details)
-                    logger.log(
-                        phase_id,
-                        "TRAFFIC_LIGHT",
-                        cur_speed,
-                        "RED_LIGHT_VIOLATION",
-                        violation_details,
-                    )
-                    # start reaction monitoring
-                    violation_pending = True
-                    violation_type = "TRAFFIC_LIGHT"
-                    violation_start_time = time.time()
-                    violation_baseline_control = {
-                        "throttle": control.throttle if control else 0.0,
-                        "brake": control.brake if control else 0.0,
-                        "steer": control.steer if control else 0.0,
-                        "hand_brake": control.hand_brake if control else False,
-                    }
-                    violation_reaction_logged = False
-                    traffic_violation_active = True
-                    # hud.set_alert("RED LIGHT VIOLATION!")  # Optional: show on HUD
+            # 4. Cache vehicle state — each attribute is one client round-trip
+            vehicle_loc = vehicle.get_location()
+            velocity = vehicle.get_velocity()
+            cur_speed = 3.6 * math.sqrt(velocity.x**2 + velocity.y**2 + velocity.z**2)
 
-            elif (
-                tl_state == carla.TrafficLightState.Yellow
-                and cur_speed > TOLERANCE_KMH
-                and not traffic_violation_active
-            ):
-                logger.log(
-                    phase_id,
-                    "TRAFFIC_LIGHT",
-                    cur_speed,
-                    "YELLOW_LIGHT_PASS",
-                    f"Passed yellow at {vehicle.get_location()}",
-                )
-                traffic_violation_active = True
-        else:
-            traffic_violation_active = False
-        hud_direction = scenario_meta[waypoint_index]
-        # ----------------------------
-        # Waypoint guidance
-        # ----------------------------
-        if waypoint_index < len(scenario_waypoints):
-            target_wp = scenario_waypoints[waypoint_index]
-            wp_loc = target_wp.transform.location
-            dist = vehicle_loc.distance(wp_loc)
+            # 5. Engine audio volume tracks speed
+            now = time.time()
+            if engine_sound and now - last_audio_update > 0.1:
+                engine_sound.set_volume(min(1.0, cur_speed / 80.0))
+                last_audio_update = now
 
-            if dist < WAYPOINT_RADIUS:
-                waypoint_index += 1
-                reacted = False
+            # 6. Violation detection and reaction tracking
+            speed_limit = violation_tracker.update(vehicle, control, cur_speed)
+            overspeed = cur_speed > speed_limit + TOLERANCE_KMH
+
+            # 7. Waypoint progress and scenario triggers
+            waypoint_navigator.update(vehicle_loc)
+
+            # 8. Landmark proximity check (no map query — uses cached list)
+            alert = check_landmark_ahead(vehicle_loc, cached_landmarks)
+
+            # 9. WebSocket broadcast (non-blocking update; actual send is async)
+            if ws_server:
+                ws_server.update_payload({
+                    "phase": phase_id,
+                    "speed": round(cur_speed, 2),
+                    "speed_limit": int(speed_limit),
+                    "overspeed": overspeed,
+                    "alert": alert,
+                })
+
+            # 10. HUD state update
+            hud.set_speed_limit(speed_limit)
+            hud.update(vehicle, control, speed_kmh=cur_speed)
+
+            # 11. Render — blit + flip always happens on the main thread
+            camera_manager.render(display, hud)
+
+    except KeyboardInterrupt:
+        duration = time.time() - start_time
+        print(f"Phase {phase_name} completed. Duration: {duration:.2f}s")
+        logger.log(phase_id, "STOP", duration, "PHASE_STOP", phase_name)
+
+    except Exception as e:
+        import traceback
+        print("FATAL ERROR:", e)
+        traceback.print_exc()
+
+    finally:
+        if ws_server:
+            ws_server.stop()
+        waypoint_navigator.destroy()
+        logger.close()
+        camera_manager.destroy()
+
+        try:
+            vehicle.destroy()
+        except Exception:
+            pass
+
+        for v in spawned_vehicles:
+            try:
+                v.destroy()
+            except Exception:
                 pass
 
-                if waypoint_index < len(scenario_waypoints):
-                    hud.set_direction(scenario_meta[waypoint_index])
-            else:
-                # Only trigger scenario if user traveled buffer distance from previous
-                if (
-                    waypoint_index == 1
-                    and not pedestrian
-                    and not scenario_triggered[waypoint_index]
-                ):
-                    dist_to_wp = vehicle_loc.distance(wp_loc)
-                    if dist_to_wp < TRIGGER_DISTANCE:
-                        pedestrian = spawn_pedestrian_at(world, wp_loc, bp_lib)
-                        if pedestrian:
-                            scenario_triggered[waypoint_index] = True
-        else:
-            hud_direction = "Route complete"
-            hud.set_direction(hud_direction)
+        for walker, ctrl in spawned_walkers:
+            try:
+                ctrl.stop()
+                ctrl.destroy()
+                walker.destroy()
+            except Exception:
+                pass
 
-        # ----------------------------
-        # SPEED LIMIT (RIGHT HUD)
-        # ----------------------------
-        # current_virtual_speed = virtual_speed_limits.get(waypoint_index, 60)
-        wp = carla_map.get_waypoint(vehicle.get_location())
-        speed_limit = vehicle.get_speed_limit()
-        overspeed = cur_speed > speed_limit + TOLERANCE_KMH
-        if cur_speed > speed_limit + TOLERANCE_KMH:
-            if not speed_violation_active:
-                speed_violation_active = True
-                max_speed_during_violation = cur_speed
-                violation_speed_limit = speed_limit
-                print(violation_speed_limit)
-                violation_location = vehicle.get_location()
-                # start reaction monitoring for speed violation
-                violation_pending = True
-                violation_type = "SPEED_LIMIT"
-                violation_start_time = time.time()
-                violation_baseline_control = {
-                    "throttle": control.throttle if control else 0.0,
-                    "brake": control.brake if control else 0.0,
-                    "steer": control.steer if control else 0.0,
-                    "hand_brake": control.hand_brake if control else False,
-                }
-                violation_reaction_logged = False
-            else:
-                max_speed_during_violation = max(max_speed_during_violation, cur_speed)
-        else:
-            if speed_violation_active:
-                details = f"Speed {max_speed_during_violation:.2f} km/h > limit {violation_speed_limit:.2f} km/h at {violation_location}"
-                logger.log(
-                    phase_id,
-                    "SPEED_LIMIT",
-                    max_speed_during_violation,
-                    "SPEED_VIOLATION",
-                    details,
-                )
-                print(details)
-                # Log resolution of the violation (driver returned under speed limit)
-                try:
-                    cur_control = {
-                        "throttle": control.throttle if control else 0.0,
-                        "brake": control.brake if control else 0.0,
-                        "steer": control.steer if control else 0.0,
-                        "hand_brake": control.hand_brake if control else False,
-                    }
-                except Exception:
-                    cur_control = {}
-                resolved_time = time.time() - violation_start_time if violation_start_time else 0.0
-                logger.log(
-                    phase_id,
-                    "SPEED_LIMIT",
-                    cur_speed,
-                    "REACTION",
-                    f"action=VIOLATION_RESOLVED|time={resolved_time:.2f}s|reaction_logged={violation_reaction_logged}|control={cur_control}",
-                )
-                # clear pending reaction state
-                violation_pending = False
-                violation_reaction_logged = True
-            speed_violation_active = False
-            max_speed_during_violation = 0.0
-            violation_speed_limit = 0.0
-            violation_location = None
-        hud.set_speed_limit(speed_limit)
-        # HUD Update
-        hud.update(vehicle, control)
+        pygame.quit()
+        print("Experiment completed, all actors destroyed.")
 
-        # Reaction detection: look for user response after a violation
-        if violation_pending and not violation_reaction_logged:
-            now = time.time()
-            elapsed_react = now - violation_start_time
-            cur_control = {
-                "throttle": control.throttle if control else 0.0,
-                "brake": control.brake if control else 0.0,
-                "steer": control.steer if control else 0.0,
-                "hand_brake": control.hand_brake if control else False,
-            }
-            # simple reaction heuristics
-            reaction = None
-            if (
-                cur_control["brake"] - violation_baseline_control.get("brake", 0.0)
-                > 0.1
-            ):
-                reaction = "BRAKE"
-            elif (
-                violation_baseline_control.get("throttle", 0.0)
-                - cur_control["throttle"]
-                > 0.2
-            ):
-                reaction = "REDUCE_THROTTLE"
-            elif (
-                abs(cur_control["steer"] - violation_baseline_control.get("steer", 0.0))
-                > 0.25
-            ):
-                reaction = "STEER_CHANGE"
-            elif cur_control["hand_brake"] and not violation_baseline_control.get(
-                "hand_brake", False
-            ):
-                reaction = "HANDBRAKE"
 
-            if reaction:
-                logger.log(
-                    phase_id,
-                    violation_type,
-                    cur_speed,
-                    "REACTION",
-                    f"action={reaction}|time={elapsed_react:.2f}s|control={cur_control}",
-                )
-                violation_reaction_logged = True
-                violation_pending = False
-            elif elapsed_react > REACTION_WINDOW:
-                logger.log(
-                    phase_id,
-                    violation_type,
-                    cur_speed,
-                    "REACTION",
-                    f"action=NO_REACTION|time={elapsed_react:.2f}s|control={cur_control}",
-                )
-                violation_reaction_logged = True
-                violation_pending = False
-
-        speed = vehicle.get_velocity()
-        cur_speed = 3.6 * math.sqrt(speed.x**2 + speed.y**2 + speed.z**2)
-        alert = approaching_landmark(world, vehicle)
-        if WS_ENABLED:
-            latest_payload = {
-                "phase": phase_id,
-                "speed": round(cur_speed, 2),
-                "speed_limit": int(speed_limit),
-                "overspeed": overspeed,
-                "alert": alert,
-            }
-        elapsed = time.time() - start_time
-
-        # Optional: could also run phase_manager logic here
-        # manager.run_phase_step(phase_id)
-
-except KeyboardInterrupt:
-    print("Experiment interrupted by user.")
-    print(f"Phase {phase_name} completed. Duration: {elapsed:.2f} seconds.")
-    logger.log(phase_id, "STOP", duration, "PHASE_STOP", phase_name)
-    ws_running = False
-    if pedestrian:
-        pedestrian.destroy()
-    logger.close()
-    if camera is not None:
-        camera.stop()
-        camera.destroy()
-    if vehicle is not None:
-        vehicle.destroy()
-    for veh in spawned_vehicles:
-        veh.destroy()
-    for walker in spawned_walkers:
-        walker.destroy()
-    for cam in [left_mirror_cam, right_mirror_cam, rear_mirror_cam]:
-        if cam:
-            cam.stop()
-            cam.destroy()
-
-    pygame.quit()
-    print("Experiment completed, all actors destroyed.")
-
-except Exception as e:
-    print("FATAL ERROR:", e)
-    import traceback
-
-    traceback.print_exc()
-
-finally:
-    ws_running = False
-    if pedestrian:
-        pedestrian.destroy()
-    logger.close()
-    if camera is not None:
-        camera.stop()
-        camera.destroy()
-    if vehicle is not None:
-        vehicle.destroy()
-    for veh in spawned_vehicles:
-        veh.destroy()
-    for walker in spawned_walkers:
-        walker.destroy()
-    for cam in [left_mirror_cam, right_mirror_cam, rear_mirror_cam]:
-        if cam:
-            cam.stop()
-            cam.destroy()
-
-    pygame.quit()
-    print("Experiment completed, all actors destroyed.")
+if __name__ == "__main__":
+    main()
